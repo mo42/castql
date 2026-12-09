@@ -1,0 +1,302 @@
+//! End-to-end test: compiles and runs the example project with the system C++
+//! compiler, then checks a materialized result.
+use std::path::Path;
+use std::process::Command;
+
+#[test]
+fn shop_example_runs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/shop");
+    let status = Command::new(env!("CARGO_BIN_EXE_sqlc"))
+        .args(["run", "--portable", "-p"])
+        .arg(&root)
+        .status()
+        .expect("run sqlc");
+    assert!(status.success());
+    // Read by other models: materialized as Parquet.
+    let out = root.join("target/out");
+    let pq = std::fs::read(out.join("customer_revenue.parquet")).unwrap();
+    assert!(pq.starts_with(b"PAR1") && pq.ends_with(b"PAR1"));
+    assert!(!out.join("customer_revenue.csv").exists());
+    // Final models are CSV; these read customer_revenue back.
+    let top = std::fs::read_to_string(out.join("top_customers.csv")).unwrap();
+    assert_eq!(
+        top,
+        "name,revenue\nAlice,187.9\n\"Carol, Jr.\",99.8\nBob,99.0\n"
+    );
+    let by_country = std::fs::read_to_string(out.join("revenue_by_country.csv")).unwrap();
+    assert_eq!(
+        by_country,
+        "country,customers,revenue,avg_revenue\n\
+         DE,2,287.7,143.85\n\
+         US,1,99.0,99.0\n\
+         FR,1,36.75,36.75\n"
+    );
+}
+
+#[test]
+fn cycles_are_rejected() {
+    let dir = std::env::temp_dir().join(format!("sqlc-cycle-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    std::fs::write(dir.join("models/a.sql"), "SELECT * FROM b").unwrap();
+    std::fs::write(dir.join("models/b.sql"), "SELECT * FROM a").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_sqlc"))
+        .args(["build", "-p"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("dependency cycle detected: a -> b -> a"));
+}
+
+#[test]
+fn failing_model_only_skips_downstream() {
+    let dir = std::env::temp_dir().join(format!("sqlc-isolation-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    std::fs::write(dir.join("models/good.sql"), "SELECT 1 AS x").unwrap();
+    std::fs::write(dir.join("models/bad.sql"), "SELECT 'a' + 1 AS y").unwrap();
+    std::fs::write(dir.join("models/after_bad.sql"), "SELECT * FROM bad").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_sqlc"))
+        .args(["run", "--portable", "-p"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let good = std::fs::read_to_string(dir.join("target/out/good.csv"));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(!out.status.success());
+    assert!(stdout.contains("ERROR bad"), "{stdout}");
+    assert!(stdout.contains("SKIP  after_bad"), "{stdout}");
+    assert_eq!(good.unwrap(), "x\n1\n");
+}
+
+/// Parallel pipelines give byte-identical results: runs a project on one
+/// thread, then on five with tiny file parts (so even these small files are
+/// split), and compares every output. `s.csv` has stray quotes, which can
+/// misplace the split points: its query reruns on one thread.
+#[test]
+fn parallel_matches_sequential() {
+    let dir = std::env::temp_dir().join(format!("sqlc-parallel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    std::fs::create_dir_all(dir.join("seeds")).unwrap();
+    let mut csv = String::from("id,grp,name,v,note\n");
+    for i in 0..3000 {
+        let name = match i % 13 {
+            3 => "\"quoted, with comma\"".to_string(),
+            5 => "\"two\nlines\"".to_string(),
+            _ => format!("n{}", i % 97),
+        };
+        let v = if i % 17 == 0 {
+            String::new()
+        } else {
+            (i * 7919 % 1000).to_string()
+        };
+        csv += &format!("{i},{},{name},{v},x{}\n", i % 23, i % 5);
+    }
+    std::fs::write(dir.join("seeds/t.csv"), &csv).unwrap();
+    // A stray quote in an unquoted field.
+    std::fs::write(dir.join("seeds/s.csv"), csv.replace(",n7,", ",a\"b,")).unwrap();
+    let mut dim = String::from("grp,label\n");
+    for g in 0..20 {
+        dim += &format!("{g},g{g}\n");
+    }
+    std::fs::write(dir.join("seeds/dim.csv"), dim).unwrap();
+    let models = [
+        ("rows", "SELECT id, name, v FROM t WHERE v > 500"),
+        (
+            "agg",
+            "SELECT grp, count(*) AS n, count(v) AS nv, sum(v) AS sv, min(name) AS mn, max(v) AS mx, \
+             string_agg(name, '|') AS names, string_agg(id::VARCHAR, ',' ORDER BY v DESC) AS ids, \
+             first(name) AS f, last(id) AS l, any_value(v) AS a, mode(v) AS mo, arg_max(id, v) AS am, \
+             count(DISTINCT name) AS dn FROM t GROUP BY grp",
+        ),
+        ("total", "SELECT count(*) AS n, sum(v) AS s, string_agg(name, ';') AS all_names FROM t"),
+        ("topk", "SELECT id, v FROM t ORDER BY v DESC NULLS LAST LIMIT 25"),
+        ("sorted", "SELECT id, grp FROM t ORDER BY grp"),
+        ("distinct", "SELECT DISTINCT name, v % 7 AS m FROM t"),
+        ("distinct_limit", "SELECT DISTINCT grp FROM t LIMIT 5"),
+        ("many_groups", "SELECT id % 1500 AS k, count(*) AS n, min(name) AS mn FROM t GROUP BY k"),
+        ("full_dups", "SELECT a.id, b.id AS bid FROM t a FULL JOIN t b ON a.v = b.v + 1 AND b.grp < 3"),
+        ("sorted_text", "SELECT id, name, v FROM t ORDER BY name DESC, v NULLS FIRST"),
+        ("win_whole", "SELECT id, rank() OVER (ORDER BY name, v DESC) AS r FROM t"),
+        ("win", "SELECT id, row_number() OVER (PARTITION BY grp ORDER BY v) AS rn FROM t"),
+        ("joined", "SELECT t.id, d.label FROM t JOIN dim d ON t.grp = d.grp"),
+        ("lefted", "SELECT t.id, d.label FROM t LEFT JOIN dim d ON t.grp = d.grp"),
+        ("righted", "SELECT t.id, d.label FROM t RIGHT JOIN dim d ON t.grp = d.grp AND t.v > 990"),
+        ("mid", "SELECT id, grp, name FROM t WHERE id % 3 = 0"),
+        ("from_mid", "SELECT grp, string_agg(name, ',') AS names FROM mid GROUP BY grp"),
+        ("cte", "WITH c AS (SELECT id, v FROM t WHERE v < 100) SELECT * FROM c"),
+        ("stray", "SELECT grp, string_agg(name, '|') AS names FROM s GROUP BY grp"),
+    ];
+    for (name, sql) in models {
+        std::fs::write(dir.join(format!("models/{name}.sql")), sql).unwrap();
+    }
+    let run = |threads: &str, agg_local_max: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_sqlc"))
+            .args(["run", "--portable", "-p"])
+            .arg(&dir)
+            .env("SQLC_THREADS", threads)
+            .env("SQLC_MIN_PART_BYTES", "64")
+            // Small values make grouping and DISTINCT spill to partitions.
+            .env("SQLC_AGG_LOCAL_MAX", agg_local_max)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let mut files = std::collections::BTreeMap::new();
+        for e in std::fs::read_dir(dir.join("target/out")).unwrap() {
+            let p = e.unwrap().path();
+            files.insert(
+                p.file_name().unwrap().to_owned(),
+                std::fs::read(&p).unwrap(),
+            );
+        }
+        files
+    };
+    let seq = run("1", "32768");
+    let par = run("5", "32768");
+    let spilled = run("5", "3");
+    let spilled_seq = run("1", "2");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(seq.len(), models.len());
+    for (name, data) in &seq {
+        assert!(
+            par[name] == *data,
+            "{name:?} differs between 1 and 5 threads"
+        );
+        assert!(spilled[name] == *data, "{name:?} differs when spilled");
+        assert!(
+            spilled_seq[name] == *data,
+            "{name:?} differs when spilled on 1 thread"
+        );
+    }
+}
+
+/// Sorts whose input is known to be sorted (it reads a query ending in
+/// ORDER BY) are skipped: the results equal those of really sorting (the
+/// same queries reading the upstream file by path, whose order is unknown),
+/// and an input that is not in the declared order is an error.
+#[test]
+fn presorted_inputs_skip_sorts() {
+    let dir = std::env::temp_dir().join(format!("sqlc-presorted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    std::fs::create_dir_all(dir.join("seeds")).unwrap();
+    let mut csv = String::from("id,g,name,v\n");
+    for i in 0..4000u64 {
+        let h = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40;
+        let v = if h % 11 == 0 {
+            String::new()
+        } else {
+            (h % 101).to_string()
+        };
+        csv += &format!("{i},{},n{},{v}\n", h % 17, h % 7);
+    }
+    std::fs::write(dir.join("seeds/t.csv"), &csv).unwrap();
+    let upstream = [
+        (
+            "up",
+            "SELECT id, g, name, v FROM t ORDER BY v NULLS FIRST, name DESC, id",
+        ),
+        (
+            "up2",
+            "SELECT id, g, v FROM t ORDER BY g, v DESC NULLS LAST, id",
+        ),
+        // Same schema as up, in another order (read below, so Parquet).
+        ("other", "SELECT id, g, name, v FROM t ORDER BY id DESC"),
+        ("from_other", "SELECT count(*) AS n FROM other"),
+    ];
+    let downstream = [
+        (
+            "prefix",
+            "SELECT * FROM up ORDER BY v NULLS FIRST, name DESC",
+            "up",
+        ),
+        (
+            "filtered",
+            "SELECT id, v AS w FROM up WHERE g < 9 ORDER BY w NULLS FIRST",
+            "up",
+        ),
+        (
+            "limited",
+            "SELECT id, v FROM up ORDER BY v NULLS FIRST LIMIT 9 OFFSET 2",
+            "up",
+        ),
+        (
+            "grouped",
+            "SELECT g, count(*) AS n FROM up2 GROUP BY g ORDER BY g",
+            "up2",
+        ),
+        (
+            "win",
+            "SELECT id, row_number() OVER (PARTITION BY g ORDER BY v DESC NULLS LAST) AS rn, \
+             sum(v) OVER (PARTITION BY g ORDER BY v DESC NULLS LAST) AS s FROM up2",
+            "up2",
+        ),
+        (
+            "win_whole",
+            "SELECT id, rank() OVER (ORDER BY g, v DESC NULLS LAST) AS r FROM up2",
+            "up2",
+        ),
+    ];
+    for (name, sql) in upstream {
+        std::fs::write(dir.join(format!("models/{name}.sql")), sql).unwrap();
+    }
+    for (name, sql, _) in downstream {
+        std::fs::write(dir.join(format!("models/{name}.sql")), sql).unwrap();
+    }
+    let sqlc = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_sqlc"))
+            .args(args)
+            .arg("-p")
+            .arg(&dir)
+            .args(["--portable"].iter().filter(|_| args[0] != "explain"))
+            .env("SQLC_THREADS", "3")
+            .env("SQLC_MIN_PART_BYTES", "64")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    sqlc(&["run"]);
+    // References: the same queries reading the files, which do sort.
+    for (name, sql, up) in downstream {
+        let path = format!("FROM 'target/out/{up}.parquet' {up}");
+        let sql = sql.replace(&format!("FROM {up}"), &path);
+        std::fs::write(dir.join(format!("models/{name}_ref.sql")), sql).unwrap();
+    }
+    sqlc(&["run"]);
+    for (name, _, _) in downstream {
+        let plan = sqlc(&["explain", name]);
+        assert!(
+            plan.contains("sort skipped") || plan.contains("presorted"),
+            "{name} still sorts:\n{plan}"
+        );
+        let reference = sqlc(&["explain", &format!("{name}_ref")]);
+        assert!(!reference.contains("sort skipped") && !reference.contains("presorted"));
+        let got = std::fs::read(dir.join(format!("target/out/{name}.csv"))).unwrap();
+        let want = std::fs::read(dir.join(format!("target/out/{name}_ref.csv"))).unwrap();
+        assert!(got == want, "{name} differs from its sorted reference");
+    }
+    // An upstream file in another order is detected.
+    std::fs::copy(
+        dir.join("target/out/other.parquet"),
+        dir.join("target/out/up.parquet"),
+    )
+    .unwrap();
+    let out = Command::new(dir.join("target/bin/prefix"))
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not in the order"));
+}

@@ -1,0 +1,9 @@
+id,name,note,amount
+1,plain,short,10
+2,"with, comma","multi
+line note",20
+3,"quote ""inside""","a much longer note that spans more than thirty-two bytes, with commas, too",30
+4,"long name exceeding the simd block width of thirty two bytes",,40
+5,,"""quoted"" start",
+6,last,"ends with newline
+",60

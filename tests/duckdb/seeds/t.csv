@@ -1,0 +1,7 @@
+id,grp,x,y,s,b
+1,a,10,1.5,foo,true
+2,a,20,,bar,false
+3,b,,2.5,,true
+4,b,40,3.5,baz,
+5,c,50,-1,Foo,false
+6,,60,0,qux,true

@@ -1,0 +1,11 @@
+order_id,customer_id,sku,quantity,ordered_at,status
+1001,1,A1,1,2024-04-01,completed
+1002,1,A2,2,2024-04-01,completed
+1003,2,B1,1,2024-04-02,completed
+1004,3,C1,10,2024-04-02,returned
+1005,3,A1,2,2024-04-03,completed
+1006,4,B2,3,2024-04-03,completed
+1007,2,A2,1,2024-04-04,pending
+1008,9,A1,1,2024-04-04,completed
+1009,1,B1,1,2024-04-05,completed
+1010,3,ZZ,1,2024-04-05,completed

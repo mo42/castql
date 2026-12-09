@@ -1,0 +1,6 @@
+id,name,country,signup_date
+1,Alice,DE,2024-01-15
+2,Bob,US,2024-02-01
+3,"Carol, Jr.",DE,2024-02-20
+4,Dave,FR,2024-03-05
+5,Eve,,2024-03-30
