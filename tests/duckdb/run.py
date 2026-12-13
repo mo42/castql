@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""DuckDB conformance harness for sqlc.
+"""DuckDB conformance harness for castql.
 
-Runs every query of a corpus through sqlc (as queries of one project) and
+Runs every query of a corpus through castql (as queries of one project) and
 through DuckDB (as views), then compares the results.
 
     pip install duckdb
-    python3 tests/duckdb/run.py [--sqlc target/debug/sqlc] [-v] [-k FILTER]
+    python3 tests/duckdb/run.py [--castql target/debug/castql] [-v] [-k FILTER]
 
 Corpus format (tests/duckdb/corpus/*.sql):
 
@@ -28,8 +28,8 @@ error in one of them is the query's error). Tables live on in DuckDB, so
 every script names its own.
 
 seeds/files/shop.duckdb is a DuckDB database made from
-tests/duckdb/duckdb_seed.sql. sqlc reads it through libduckdb: the one in
-`SQLC_LIBDUCKDB` or the system's, else this Python module's own library
+tests/duckdb/duckdb_seed.sql. castql reads it through libduckdb: the one in
+`CASTQL_LIBDUCKDB` or the system's, else this Python module's own library
 (with libpython preloaded, which it needs).
 
 `ordered` compares row order (otherwise rows are compared as multisets),
@@ -37,7 +37,7 @@ tests/duckdb/duckdb_seed.sql. sqlc reads it through libduckdb: the one in
 divergence (reported as XFAIL, or XPASS once it is fixed). Queries can reference
 seeds (tests/duckdb/seeds/*.csv) and earlier queries by name.
 
-Outcomes: PASS; FAIL (different results: a bug); UNSUPPORTED (sqlc rejects a
+Outcomes: PASS; FAIL (different results: a bug); UNSUPPORTED (castql rejects a
 query DuckDB accepts: the roadmap); ERROR-MISMATCH (one engine errors).
 Exit status is 1 if anything FAILs.
 """
@@ -65,7 +65,7 @@ import time
 
 # TIMESTAMP WITH TIME ZONE values are shown in the session time zone: pin
 # both engines to one with daylight saving time (before DuckDB loads ICU).
-os.environ["TZ"] = os.environ.get("SQLC_TEST_TZ", "Europe/Berlin")
+os.environ["TZ"] = os.environ.get("CASTQL_TEST_TZ", "Europe/Berlin")
 
 import duckdb
 
@@ -125,7 +125,7 @@ def sort_key(row):
 
 
 def parquet_text(db, path, types):
-    """The rows of a Parquet file sqlc wrote, as DuckDB renders them. sqlc
+    """The rows of a Parquet file castql wrote, as DuckDB renders them. castql
     stores INTERVALs losslessly as 16 bytes (months, days, microseconds),
     which DuckDB reads as a BLOB."""
     rel = db.sql(f"SELECT * FROM read_parquet('{path}')")
@@ -202,8 +202,8 @@ def start_mysql(tmp):
 
 
 def libduckdb_env():
-    """Environment for sqlc to find libduckdb (see the module docstring)."""
-    if os.environ.get("SQLC_LIBDUCKDB") or ctypes.util.find_library("duckdb"):
+    """Environment for castql to find libduckdb (see the module docstring)."""
+    if os.environ.get("CASTQL_LIBDUCKDB") or ctypes.util.find_library("duckdb"):
         return {}
     lib = glob.glob(os.path.join(os.path.dirname(duckdb.__file__), "..", "_duckdb*.so"))
     lib += glob.glob(os.path.join(os.path.dirname(duckdb.__file__), "_duckdb*.so"))
@@ -211,7 +211,7 @@ def libduckdb_env():
     if not lib or not os.path.isfile(pylib):
         return {}
     pre = os.environ.get("LD_PRELOAD", "")
-    return {"SQLC_LIBDUCKDB": os.path.abspath(lib[0]), "LD_PRELOAD": f"{pylib} {pre}".strip()}
+    return {"CASTQL_LIBDUCKDB": os.path.abspath(lib[0]), "LD_PRELOAD": f"{pylib} {pre}".strip()}
 
 
 def split_statements(sql):
@@ -243,7 +243,7 @@ def split_attach(sql):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--sqlc", default=os.path.join(REPO, "target/debug/sqlc"))
+    ap.add_argument("--castql", default=os.path.join(REPO, "target/debug/castql"))
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("-k", "--filter", default="")
     ap.add_argument("--keep", action="store_true", help="keep the generated project")
@@ -252,7 +252,7 @@ def main():
     queries = [q for q in parse_corpus(sorted(glob.glob(os.path.join(HERE, "corpus", "*.sql"))))]
     if args.filter:
         queries = [q for q in queries if args.filter in q["name"]]
-    proj = tempfile.mkdtemp(prefix="sqlc-duckdb-")
+    proj = tempfile.mkdtemp(prefix="castql-duckdb-")
     shutil.copytree(os.path.join(HERE, "seeds"), os.path.join(proj, "seeds"))
     with duckdb.connect(os.path.join(proj, "seeds", "files", "shop.duckdb")) as con:
         with open(os.path.join(HERE, "duckdb_seed.sql")) as f:
@@ -260,7 +260,7 @@ def main():
     os.makedirs(os.path.join(proj, "queries"))
     pg = None
     if any("$PG" in q["sql"] for q in queries):
-        pg_dir = tempfile.mkdtemp(prefix="sqlc-pg-")
+        pg_dir = tempfile.mkdtemp(prefix="castql-pg-")
         atexit.register(lambda: shutil.rmtree(pg_dir, ignore_errors=True))
         pg = start_postgres(pg_dir)
         if pg is None:
@@ -269,7 +269,7 @@ def main():
             queries = [q for q in queries if "$PG" not in q["sql"]]
     my = None
     if any("$MY" in q["sql"] for q in queries):
-        my_dir = tempfile.mkdtemp(prefix="sqlc-my-")
+        my_dir = tempfile.mkdtemp(prefix="castql-my-")
         atexit.register(lambda: shutil.rmtree(my_dir, ignore_errors=True))
         my = start_mysql(my_dir)
         if my is None:
@@ -336,7 +336,7 @@ def main():
         with open(os.path.join(proj, "queries", q["name"] + ".sql"), "w") as f:
             f.write(q["sql"] + "\n")
 
-    run = subprocess.run([args.sqlc, "run", "--portable", "-p", proj], capture_output=True, text=True, env=env)
+    run = subprocess.run([args.castql, "run", "--portable", "-p", proj], capture_output=True, text=True, env=env)
     errors = {}
     lines = (run.stdout + "\n" + run.stderr).splitlines()
     for i, line in enumerate(lines):
@@ -347,7 +347,7 @@ def main():
                 msg = lines[i + 1].strip()
             errors.setdefault(m.group(2), (m.group(1), msg))
     if not errors and run.returncode != 0 and "Done." not in run.stdout:
-        sys.exit(f"sqlc failed:\n{run.stdout}\n{run.stderr}")
+        sys.exit(f"castql failed:\n{run.stdout}\n{run.stderr}")
 
     os.chdir(proj)  # relative CSV paths resolve against the project root
     db = duckdb.connect()
@@ -414,17 +414,17 @@ def main():
             if duck_err and ours_err:
                 status, detail = "PASS", ""
             elif duck_err:
-                status, detail = "ERROR-MISMATCH", f"DuckDB: {duck_err}; sqlc succeeded"
+                status, detail = "ERROR-MISMATCH", f"DuckDB: {duck_err}; castql succeeded"
             else:
-                status, detail = "ERROR-MISMATCH", f"expected an error; sqlc: {ours_err}"
+                status, detail = "ERROR-MISMATCH", f"expected an error; castql: {ours_err}"
         elif ours_err and ours_err[1].startswith("queries/"):
             status, detail = "UNSUPPORTED", ours_err[1][:160]
         elif ours_err:
-            status, detail = "ERROR-MISMATCH", f"sqlc failed at runtime: {ours_err[1][:160]}"
+            status, detail = "ERROR-MISMATCH", f"castql failed at runtime: {ours_err[1][:160]}"
         else:
             same = ours == duck if "ordered" in flags else sorted(ours, key=sort_key) == sorted(duck, key=sort_key)
             status = "PASS" if same else "FAIL"
-            detail = "" if same else f"\n      sqlc:   {ours[:8]}\n      duckdb: {duck[:8]}"
+            detail = "" if same else f"\n      castql:   {ours[:8]}\n      duckdb: {duck[:8]}"
         if "xfail" in flags:
             status = "XPASS" if status == "PASS" else "XFAIL"
         counts[status] += 1

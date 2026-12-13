@@ -1,8 +1,8 @@
 //! DuckDB database files (`ATTACH 'file.duckdb' AS d`, then `d.table` or
 //! `d.schema.table`): the columns of a table or view, read through DuckDB's
-//! own library (libduckdb, loaded when needed; `SQLC_LIBDUCKDB` names it).
+//! own library (libduckdb, loaded when needed; `CASTQL_LIBDUCKDB` names it).
 //! The program has DuckDB copy the columns it uses to a temporary Parquet
-//! file, which it reads as any other (see `sqlc::duckdb_export`).
+//! file, which it reads as any other (see `castql::duckdb_export`).
 
 use crate::postgres::Layout;
 use crate::types::{Base, Col, Schema, Ty};
@@ -61,15 +61,15 @@ struct Duck {
     close: Destroy,
 }
 
-/// The library: `SQLC_LIBDUCKDB`, else libduckdb from the system.
+/// The library: `CASTQL_LIBDUCKDB`, else libduckdb from the system.
 fn library() -> Result<*mut c_void, String> {
-    let names: Vec<String> = match std::env::var("SQLC_LIBDUCKDB") {
+    let names: Vec<String> = match std::env::var("CASTQL_LIBDUCKDB") {
         Ok(p) if !p.is_empty() => vec![p],
         _ => vec!["libduckdb.so".into(), "libduckdb.dylib".into()],
     };
     let mut why = String::new();
     for n in &names {
-        let c = CString::new(n.as_str()).map_err(|_| "invalid SQLC_LIBDUCKDB")?;
+        let c = CString::new(n.as_str()).map_err(|_| "invalid CASTQL_LIBDUCKDB")?;
         let h = unsafe {
             dlopen(c.as_ptr(), 1 /* RTLD_LAZY */)
         };
@@ -80,7 +80,7 @@ fn library() -> Result<*mut c_void, String> {
     }
     Err(format!(
         "reading DuckDB database files needs DuckDB's library, libduckdb \
-         (install it, or set SQLC_LIBDUCKDB to its path): {why}"
+         (install it, or set CASTQL_LIBDUCKDB to its path): {why}"
     ))
 }
 

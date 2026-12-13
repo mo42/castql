@@ -1,5 +1,5 @@
-// sqlc runtime: the out-of-line part (see sqlc_runtime.hpp).
-#include "sqlc_runtime.hpp"
+// castql runtime: the out-of-line part (see castql_runtime.hpp).
+#include "castql_runtime.hpp"
 #include <cerrno>
 #include <cstring>
 #include <ctime>
@@ -17,7 +17,7 @@
 extern char** environ;
 #include <unistd.h>
 
-namespace sqlc {
+namespace castql {
 
 thread_local bool Speculative::on = false;
 
@@ -152,7 +152,7 @@ const char* table_path(size_t t) {
 void retry_sequential(const std::string& why) {
   if (threads() > 1 && g_argv) {
     // Replaces the whole process (all threads); outputs are reopened.
-    ::setenv("SQLC_THREADS", "1", 1);
+    ::setenv("CASTQL_THREADS", "1", 1);
     ::execv("/proc/self/exe", g_argv);
   }
   if (g_script)
@@ -185,19 +185,19 @@ static size_t env_size(const char* name, size_t dflt) {
 size_t threads() {
   static const size_t n = [] {
     size_t hw = std::thread::hardware_concurrency();
-    size_t t = env_size("SQLC_THREADS", hw ? hw : 1);
+    size_t t = env_size("CASTQL_THREADS", hw ? hw : 1);
     return std::clamp<size_t>(t, 1, 256);
   }();
   return n;
 }
 
 size_t agg_local_max() {
-  static const size_t n = std::max<size_t>(1, env_size("SQLC_AGG_LOCAL_MAX", size_t(1) << 15));
+  static const size_t n = std::max<size_t>(1, env_size("CASTQL_AGG_LOCAL_MAX", size_t(1) << 15));
   return n;
 }
 
 size_t min_part_bytes() {
-  static const size_t n = std::max<size_t>(1, env_size("SQLC_MIN_PART_BYTES", size_t(1) << 20));
+  static const size_t n = std::max<size_t>(1, env_size("CASTQL_MIN_PART_BYTES", size_t(1) << 20));
   return n;
 }
 
@@ -1796,7 +1796,7 @@ int anon_file(const char* name) {
   if (fd >= 0)
     return fd;
 #endif
-  std::string t = (env_or("TMPDIR").empty() ? std::string("/tmp") : env_or("TMPDIR")) + "/sqlc-XXXXXX";
+  std::string t = (env_or("TMPDIR").empty() ? std::string("/tmp") : env_or("TMPDIR")) + "/castql-XXXXXX";
   int fd2 = ::mkstemp(t.data());
   if (fd2 >= 0)
     ::unlink(t.c_str());
@@ -1815,8 +1815,8 @@ namespace {
 // Fetches `https` (curl config `cfg`) into an anonymous file; its path
 // (/proc/self/fd/N or /dev/fd/N) stays valid for the whole run.
 std::string curl_fetch(const std::string& url, const std::string& https, const std::string& cfg) {
-  int out = anon_file("sqlc-remote");
-  int conf = anon_file("sqlc-curl");
+  int out = anon_file("castql-remote");
+  int conf = anon_file("castql-curl");
   if (out < 0 || conf < 0)
     fail("cannot create a temporary file to download " + url);
   if (::write(conf, cfg.data(), cfg.size()) != ssize_t(cfg.size()))
@@ -5555,4 +5555,4 @@ std::string format_printf(std::string_view f, const std::vector<FmtArg>& args) {
   return out;
 }
 
-} // namespace sqlc
+} // namespace castql

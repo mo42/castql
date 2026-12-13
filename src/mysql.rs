@@ -336,10 +336,10 @@ pub fn query_schema(conninfo: &str, sql: &str) -> Result<(Schema, Layout), Strin
     let my = My::connect(conninfo)?;
     let sql = sql.trim().trim_end_matches(';');
     my.query(&format!(
-        "CREATE TEMPORARY TABLE sqlc_query AS SELECT * FROM ({sql}) AS q LIMIT 0"
+        "CREATE TEMPORARY TABLE castql_query AS SELECT * FROM ({sql}) AS q LIMIT 0"
     ))
     .map_err(|e| format!("Invalid Input Error: Failed to prepare query: {e}"))?;
-    let rows = my.query("SHOW COLUMNS FROM sqlc_query")?;
+    let rows = my.query("SHOW COLUMNS FROM castql_query")?;
     Ok(layout(rows, format!("({sql}) AS q"), "q."))
 }
 

@@ -809,7 +809,7 @@ pub fn is_aggregate(name: &str) -> bool {
     ) || rt_agg_name(name).is_some()
 }
 
-/// Runtime aggregates: SQL name -> state name (`sqlc::{state}_agg`).
+/// Runtime aggregates: SQL name -> state name (`castql::{state}_agg`).
 fn rt_agg_name(name: &str) -> Option<&'static str> {
     Some(match name {
         "count_if" | "countif" => "count_if",

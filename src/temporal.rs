@@ -1,6 +1,6 @@
 //! Parsing of DATE, TIMESTAMP, INTERVAL and DECIMAL text at compile time
 //! (literals, implicit casts of string literals, CSV schema inference).
-//! The runtime (`runtime/sqlc_runtime.hpp`) implements the same formats.
+//! The runtime (`runtime/castql_runtime.hpp`) implements the same formats.
 //!
 //! DATE is days since 1970-01-01, TIMESTAMP microseconds since then,
 //! INTERVAL (months, days, microseconds).

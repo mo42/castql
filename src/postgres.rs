@@ -307,9 +307,9 @@ pub fn table_schema(conninfo: &str, schema: &str, table: &str) -> Result<(Schema
 pub fn query_schema(conninfo: &str, sql: &str) -> Result<(Schema, Layout), String> {
     let pq = Pq::connect(conninfo)?;
     let sql = sql.trim().trim_end_matches(';');
-    pq.query(&format!("CREATE TEMPORARY VIEW sqlc_query AS {sql}"), 0)
+    pq.query(&format!("CREATE TEMPORARY VIEW castql_query AS {sql}"), 0)
         .map_err(|e| format!("Invalid Input Error: Failed to prepare query: {e}"))?;
-    let rows = pq.query(&COLS_SQL.replace("{rel}", "'sqlc_query'"), 5)?;
+    let rows = pq.query(&COLS_SQL.replace("{rel}", "'castql_query'"), 5)?;
     let cols = rows
         .into_iter()
         .map(|r| {

@@ -1,8 +1,8 @@
 [package]
-name = "sqlc"
+name = "castql"
 version = "0.1.0"
 edition = "2021"
-description = "Compile SQL queries into small, single-purpose native binaries"
+description = "Compile SQL queries into native programs and run them as a pipeline"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 

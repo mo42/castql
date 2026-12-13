@@ -126,7 +126,7 @@ pub struct Parsed {
 pub fn parse_model_attach(sql: &str) -> Result<Parsed, String> {
     let sql = crate::dialect::rewrite_frame_exclude(sql);
     let mut stmts =
-        Parser::parse_sql(&crate::dialect::SqlcDialect, &sql).map_err(|e| e.to_string())?;
+        Parser::parse_sql(&crate::dialect::CastqlDialect, &sql).map_err(|e| e.to_string())?;
     let mut attach: Vec<crate::source::Attach> = vec![];
     while stmts.len() > 1 {
         match stmts.remove(0) {

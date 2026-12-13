@@ -1,6 +1,6 @@
 # Parquet sources: seeds written by DuckDB (tools/make_parquet_seeds.py) in
 # every codec and in format v2, read by name, by path and with
-# read_parquet(); and models read by other models, which sqlc materializes
+# read_parquet(); and models read by other models, which castql materializes
 # as Parquet.
 
 query pq_all_snappy

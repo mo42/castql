@@ -9,7 +9,7 @@
 //! above 2^63; DOUBLE beyond 2^64), other numbers DOUBLE,
 //! strings VARCHAR unless every one is an ISO date, timestamp (with a UTC
 //! offset: TIMESTAMP WITH TIME ZONE) or time, arrays lists and objects
-//! structs. Values of different kinds make DuckDB's JSON type, which sqlc
+//! structs. Values of different kinds make DuckDB's JSON type, which castql
 //! holds as VARCHAR containing the (compact) JSON text.
 
 use crate::functions::{cast, type_err};
@@ -367,7 +367,7 @@ impl<'a> P<'a> {
     }
 }
 
-/// The sqlc type of an inferred type, and its JSON nodes (pre-order): 'j'
+/// The castql type of an inferred type, and its JSON nodes (pre-order): 'j'
 /// JSON text, a digit a DATE or TIMESTAMP read with that format of `fl`.
 fn to_ty(t: &Jt, top: bool, nodes: &mut String, f: &Fmts, fl: &mut Vec<String>) -> Ty {
     let mark = |nodes: &mut String, j: bool| nodes.push(if j { 'j' } else { '.' });

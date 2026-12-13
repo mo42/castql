@@ -28,10 +28,10 @@ use std::path::PathBuf;
 use std::process;
 
 const USAGE: &str = "\
-sqlc - compile SQL queries into small, single-purpose native binaries
+castql - build and run pipelines of SQL queries, each compiled to a native program
 
 USAGE:
-    sqlc <COMMAND> [OPTIONS] [QUERY...]
+    castql <COMMAND> [OPTIONS] [QUERY...]
 
 COMMANDS:
     run      Build (if needed) and run queries in dependency order

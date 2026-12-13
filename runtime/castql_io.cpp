@@ -1,4 +1,4 @@
-// Parquet reading and writing for sqlc queries.
+// Parquet reading and writing for castql queries.
 //
 // Reading supports flat (non-nested) columns of every physical type, data
 // pages v1 and v2, dictionaries, the PLAIN, RLE, DELTA_BINARY_PACKED,
@@ -9,7 +9,7 @@
 // Writing produces PLAIN, uncompressed pages: the output of one query is
 // read by the next one, and decoding plain values is the fastest.
 
-#include "sqlc_runtime.hpp"
+#include "castql_runtime.hpp"
 #include <dlfcn.h>
 #include <deque>
 #include <map>
@@ -19,7 +19,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-namespace sqlc {
+namespace castql {
 
 namespace {
 
@@ -481,7 +481,7 @@ std::string decompress_into_anon(const std::string& path, const std::string& kin
   while ((n = ::read(in, buf, sizeof buf)) > 0)
     src.append(buf, size_t(n));
   ::close(in);
-  int out = anon_file("sqlc-decompressed");
+  int out = anon_file("castql-decompressed");
   if (out < 0)
     fail("cannot create a temporary file to decompress " + path);
   std::vector<uint8_t> chunk(size_t(1) << 20);
@@ -1489,7 +1489,7 @@ std::string xlsx_csv(const char* path, const char* sheet, uint32_t c0, uint32_t 
     }
   });
   // A range past the sheet's last row ends there.
-  int fd = anon_file("sqlc-xlsx");
+  int fd = anon_file("castql-xlsx");
   if (fd < 0 || ::write(fd, out.data(), out.size()) != ssize_t(out.size()))
     fail("cannot write a temporary file for " + where);
   return fd_path(fd);
@@ -3096,11 +3096,11 @@ struct DuckApi {
 
 const DuckApi& libduckdb() {
   static const DuckApi api = [] {
-    const char* env = std::getenv("SQLC_LIBDUCKDB");
+    const char* env = std::getenv("CASTQL_LIBDUCKDB");
     void* h = env && *env ? load_lib({env}) : load_lib({"libduckdb.so", "libduckdb.dylib"});
     if (!h)
       fail("reading DuckDB database files needs DuckDB's library, libduckdb (install it, or set "
-           "SQLC_LIBDUCKDB to its path)");
+           "CASTQL_LIBDUCKDB to its path)");
     DuckApi a;
     auto sym = [&](auto& f, const char* n) {
       void* p = dlsym(h, n);
@@ -3135,7 +3135,7 @@ const std::string& duckdb_export(const char* path, const char* sql) {
   std::lock_guard lock(duck_mu);
   if (duck_dir.empty()) {
     const char* tmp = std::getenv("TMPDIR");
-    std::string t = std::string(tmp && *tmp ? tmp : "/tmp") + "/sqlc-duckdb-XXXXXX";
+    std::string t = std::string(tmp && *tmp ? tmp : "/tmp") + "/castql-duckdb-XXXXXX";
     if (!::mkdtemp(t.data()))
       fail("cannot create a temporary directory in " + std::string(tmp && *tmp ? tmp : "/tmp"));
     duck_dir = t;
@@ -4072,7 +4072,7 @@ struct ChunkDecoder {
         for (size_t i = 0; i < n; ++i)
           nn += valid[i];
       }
-      // The whole chunk in one plain page without NULLs (as sqlc writes
+      // The whole chunk in one plain page without NULLs (as castql writes
       // it): read in place.
       size_t w = c.phys == pq::INT32 ? 4 : (c.phys == pq::INT64 || c.phys == pq::DOUBLE) ? 8 : 0;
       if (pos == 0 && n == rows && nn == n && w && h.encoding == 0 && size_t(ve - v) / w >= n) {
@@ -4637,11 +4637,11 @@ void ParquetWriter::close() {
   if (!intervals.empty()) {
     m.list(5, 12, 1);
     m.begin();
-    m.str(1, "sqlc:interval_columns");
+    m.str(1, "castql:interval_columns");
     m.str(2, intervals);
     m.end();
   }
-  m.str(6, "sqlc");
+  m.str(6, "castql");
   m.end();
   write(m.s);
   uint32_t len = uint32_t(m.s.size());
@@ -4702,4 +4702,4 @@ Writer::Writer(const char* path, std::vector<OutCol> cols)
   }
 }
 
-} // namespace sqlc
+} // namespace castql

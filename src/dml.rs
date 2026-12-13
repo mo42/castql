@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 type R<T> = Result<T, String>;
 
 /// The table a script statement writes; an error for other statements and
-/// for clauses sqlc does not support.
+/// for clauses castql does not support.
 pub fn target(s: &Statement) -> R<TableRef> {
     let unsupported = |what: &str| Err(format!("{what} is not supported"));
     let one = |names: &[ast::ObjectName], what: &str| -> R<TableRef> {
@@ -483,7 +483,7 @@ fn file_schema(cat: &Catalog, path: &str, format: Format) -> R<Schema> {
         ..*cat
     };
     let sql = format!("SELECT * FROM '{}'", path.replace('\'', "''"));
-    let stmts = sqlparser::parser::Parser::parse_sql(&crate::dialect::SqlcDialect, &sql)
+    let stmts = sqlparser::parser::Parser::parse_sql(&crate::dialect::CastqlDialect, &sql)
         .map_err(|e| e.to_string())?;
     let Some(Statement::Query(q)) = stmts.into_iter().next() else {
         return Err(format!("internal: {sql}"));
@@ -511,7 +511,7 @@ mod tests {
     use crate::project::parse_model_attach;
 
     fn first(sql: &str) -> Statement {
-        sqlparser::parser::Parser::parse_sql(&crate::dialect::SqlcDialect, sql)
+        sqlparser::parser::Parser::parse_sql(&crate::dialect::CastqlDialect, sql)
             .unwrap()
             .remove(0)
     }

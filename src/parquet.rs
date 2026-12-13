@@ -1,6 +1,6 @@
 //! Parquet schemas at compile time: reads a file's footer (Thrift compact
-//! protocol) and maps its columns to sqlc types. The runtime's reader (in
-//! `runtime/sqlc_io.cpp`) applies the same mapping when decoding values.
+//! protocol) and maps its columns to castql types. The runtime's reader (in
+//! `runtime/castql_io.cpp`) applies the same mapping when decoding values.
 
 use crate::types::{Base, Col, IntW, Schema, Ty};
 use std::io::{Read, Seek, SeekFrom};
@@ -202,7 +202,7 @@ struct Footer {
     schema: Vec<Element>,
     /// Per row group, per leaf: the null count, if recorded.
     null_counts: Vec<Vec<Option<i64>>>,
-    /// Columns sqlc wrote as (months, days, micros) intervals.
+    /// Columns castql wrote as (months, days, micros) intervals.
     interval_cols: Vec<String>,
 }
 
@@ -270,7 +270,7 @@ fn footer(b: &[u8]) -> R<Footer> {
                         }
                         Ok(true)
                     })?;
-                    if k == "sqlc:interval_columns" {
+                    if k == "castql:interval_columns" {
                         f.interval_cols = v.split('\n').map(String::from).collect();
                     }
                 }
@@ -282,7 +282,7 @@ fn footer(b: &[u8]) -> R<Footer> {
     Ok(f)
 }
 
-/// The sqlc type of a (flat) column.
+/// The castql type of a (flat) column.
 fn base(e: &Element, interval: bool) -> R<Base> {
     let decimal = e.logical == 5 || e.conv == Some(5);
     if decimal {
@@ -357,7 +357,7 @@ fn base(e: &Element, interval: bool) -> R<Base> {
 pub(crate) struct Node {
     el: usize,
     kids: Vec<Node>,
-    /// The dotted path from the top-level column (for sqlc's intervals).
+    /// The dotted path from the top-level column (for castql's intervals).
     path: String,
 }
 
@@ -436,7 +436,7 @@ fn shape<'n>(s: &[Element], n: &'n Node) -> R<Shape<'n>> {
     Ok(Shape::Struct)
 }
 
-/// The sqlc type of a nested column (or member). A repeated node that is
+/// The castql type of a nested column (or member). A repeated node that is
 /// not part of a LIST or MAP is a list of its (required) self.
 fn nested_base(s: &[Element], n: &Node, repeated_list: bool, iv: &[String]) -> R<Base> {
     let e = &s[n.el];
@@ -481,7 +481,7 @@ pub fn infer_schema(path: &Path) -> Result<Schema, String> {
 }
 
 /// The schema of a Parquet file, and per column whether it is REQUIRED
-/// (how sqlc keeps a NOT NULL constraint of a table).
+/// (how castql keeps a NOT NULL constraint of a table).
 pub fn schema_required(path: &Path) -> Result<(Schema, Vec<bool>), String> {
     let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
     let mut f = std::fs::File::open(path).map_err(|e| err(&e))?;

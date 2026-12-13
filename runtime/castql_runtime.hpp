@@ -1,15 +1,15 @@
-// sqlc runtime: support code for every generated program.
+// castql runtime: support code for every generated program.
 //
 // Templates and small hot functions are defined here, so they inline into
-// the generated code; everything else lives in sqlc_runtime.cpp, which sqlc
+// the generated code; everything else lives in castql_runtime.cpp, which castql
 // compiles once per toolchain and links into every program (unused functions
 // are dropped by --gc-sections). Values are plain C++ types
 // (int64_t, double, std::string, bool, and the Date, Timestamp, Interval and
 // Dec<S> structs below); nullable values are std::optional<T>.
 // Operators are "lifted": if any argument is an empty optional, the result is
 // an empty optional (SQL NULL propagation), otherwise the plain operation runs.
-#ifndef SQLC_RUNTIME_HPP
-#define SQLC_RUNTIME_HPP
+#ifndef CASTQL_RUNTIME_HPP
+#define CASTQL_RUNTIME_HPP
 #include <algorithm>
 #include <bit>
 #include <memory>
@@ -35,7 +35,7 @@
 #include <utility>
 #include <vector>
 
-namespace sqlc {
+namespace castql {
 
 [[noreturn]] void fail(const std::string& msg);
 
@@ -46,7 +46,7 @@ namespace sqlc {
 // buffers, output), and the states are merged in thread order, so results
 // are the same as reading sequentially.
 
-// Threads to use: $SQLC_THREADS, or the hardware's.
+// Threads to use: $CASTQL_THREADS, or the hardware's.
 size_t threads();
 // Records the program's arguments (for retry_sequential).
 void set_args(int argc, char** argv);
@@ -54,7 +54,7 @@ void set_args(int argc, char** argv);
 void reserve_static_tls();
 
 // The tables of a query's script (CREATE TABLE, INSERT, ...; see dml.rs in
-// sqlc). Each statement writes the table's new version to a staging file
+// castql). Each statement writes the table's new version to a staging file
 // next to it; commit() moves the last versions into place and removes
 // dropped tables, so a script that fails changes no file.
 class Script {
@@ -102,7 +102,7 @@ struct Speculative {
 // Runs the program again on one thread (a parallel CSV read went wrong);
 // fails with `why` if it already runs on one.
 [[noreturn]] void retry_sequential(const std::string& why);
-// Smallest file part worth a thread: $SQLC_MIN_PART_BYTES, or 1 MiB.
+// Smallest file part worth a thread: $CASTQL_MIN_PART_BYTES, or 1 MiB.
 size_t min_part_bytes();
 
 // Threads worth using for `n` items of `bytes` each.
@@ -642,15 +642,15 @@ template <int S> struct Dec {
   explicit operator double() const { return double(v) / double(pow10_i128(S)); }
   auto operator<=>(const Dec&) const = default;
 };
-#define SQLC_DEC_OP(op, builtin, what)                                         \
+#define CASTQL_DEC_OP(op, builtin, what)                                         \
   template <int S> inline Dec<S> operator op(const Dec<S>& a, const Dec<S>& b) { \
     __int128 r;                                                                \
     if (builtin(a.v, b.v, &r))                                                 \
       fail("Out of Range Error: Overflow in " what " of DECIMAL");             \
     return Dec<S>::raw(r);                                                     \
   }
-SQLC_DEC_OP(+, __builtin_add_overflow, "addition")
-SQLC_DEC_OP(-, __builtin_sub_overflow, "subtraction")
+CASTQL_DEC_OP(+, __builtin_add_overflow, "addition")
+CASTQL_DEC_OP(-, __builtin_sub_overflow, "subtraction")
 template <int A, int B> inline Dec<A + B> operator*(const Dec<A>& a, const Dec<B>& b) {
   __int128 r;
   if (__builtin_mul_overflow(a.v, b.v, &r))
@@ -957,35 +957,35 @@ struct strftime_f {
   std::string operator()(TimestampTz t, std::string_view f) const;
 };
 
-} // namespace sqlc (temporarily closed for the std::hash specializations)
-template <> struct std::hash<sqlc::Date> {
-  size_t operator()(sqlc::Date d) const { return std::hash<int64_t>{}(d.days); }
+} // namespace castql (temporarily closed for the std::hash specializations)
+template <> struct std::hash<castql::Date> {
+  size_t operator()(castql::Date d) const { return std::hash<int64_t>{}(d.days); }
 };
-template <> struct std::hash<sqlc::Time> {
-  size_t operator()(sqlc::Time t) const { return std::hash<int64_t>{}(t.micros); }
+template <> struct std::hash<castql::Time> {
+  size_t operator()(castql::Time t) const { return std::hash<int64_t>{}(t.micros); }
 };
-template <> struct std::hash<sqlc::TimeTz> {
-  size_t operator()(sqlc::TimeTz t) const { return std::hash<int64_t>{}(t.micros * 100003 + t.offset); }
+template <> struct std::hash<castql::TimeTz> {
+  size_t operator()(castql::TimeTz t) const { return std::hash<int64_t>{}(t.micros * 100003 + t.offset); }
 };
-template <> struct std::hash<sqlc::TimestampTz> {
-  size_t operator()(sqlc::TimestampTz t) const { return std::hash<int64_t>{}(t.micros); }
+template <> struct std::hash<castql::TimestampTz> {
+  size_t operator()(castql::TimestampTz t) const { return std::hash<int64_t>{}(t.micros); }
 };
-template <> struct std::hash<sqlc::Timestamp> {
-  size_t operator()(sqlc::Timestamp t) const { return std::hash<int64_t>{}(t.micros); }
+template <> struct std::hash<castql::Timestamp> {
+  size_t operator()(castql::Timestamp t) const { return std::hash<int64_t>{}(t.micros); }
 };
-template <> struct std::hash<sqlc::Interval> {
-  size_t operator()(const sqlc::Interval& i) const {
+template <> struct std::hash<castql::Interval> {
+  size_t operator()(const castql::Interval& i) const {
     auto [m, d, u] = i.norm();
     return std::hash<int64_t>{}(m * 31 + d) ^ (std::hash<int64_t>{}(u) * 0x9e3779b97f4a7c15ULL);
   }
 };
-template <int S> struct std::hash<sqlc::Dec<S>> {
-  size_t operator()(const sqlc::Dec<S>& d) const {
+template <int S> struct std::hash<castql::Dec<S>> {
+  size_t operator()(const castql::Dec<S>& d) const {
     uint64_t lo = uint64_t(d.v), hi = uint64_t(d.v >> 64);
     return std::hash<uint64_t>{}(lo ^ (hi * 0x9e3779b97f4a7c15ULL));
   }
 };
-namespace sqlc {
+namespace castql {
 
 
 // ------------------------------------------------------------ nested types
@@ -1103,17 +1103,17 @@ template <class K, class V> int member_cmp(const std::pair<K, V>& a, const std::
     return c;
   return member_cmp(a.second, b.second);
 }
-#define SQLC_COMMA ,
-#define SQLC_NESTED_OPS(TPL, T)                                                                    \
+#define CASTQL_COMMA ,
+#define CASTQL_NESTED_OPS(TPL, T)                                                                    \
   TPL bool operator==(const T& a, const T& b) { return member_cmp(a, b) == 0; }                   \
   TPL bool operator!=(const T& a, const T& b) { return member_cmp(a, b) != 0; }                   \
   TPL bool operator<(const T& a, const T& b) { return member_cmp(a, b) < 0; }                     \
   TPL bool operator<=(const T& a, const T& b) { return member_cmp(a, b) <= 0; }                   \
   TPL bool operator>(const T& a, const T& b) { return member_cmp(a, b) > 0; }                     \
   TPL bool operator>=(const T& a, const T& b) { return member_cmp(a, b) >= 0; }
-SQLC_NESTED_OPS(template <class E>, List<E>)
-SQLC_NESTED_OPS(template <class K SQLC_COMMA class V>, Map<K SQLC_COMMA V>)
-SQLC_NESTED_OPS(template <class N SQLC_COMMA class... F>, Struct<N SQLC_COMMA F...>)
+CASTQL_NESTED_OPS(template <class E>, List<E>)
+CASTQL_NESTED_OPS(template <class K CASTQL_COMMA class V>, Map<K CASTQL_COMMA V>)
+CASTQL_NESTED_OPS(template <class N CASTQL_COMMA class... F>, Struct<N CASTQL_COMMA F...>)
 
 // The text of nested values: `[1, NULL]`, `{'a': x}`, `{k=v}`; a
 // string member is quoted ('...', with \' and \\) if it is empty, has
@@ -1335,7 +1335,7 @@ template <class T> inline std::string type_name() {
 }
 
 // CAST(x AS T); with Try (TRY_CAST) failures give NULL instead of an error.
-#define SQLC_CAST_FAIL(msg)                                                    \
+#define CASTQL_CAST_FAIL(msg)                                                    \
   do {                                                                         \
     if constexpr (Try)                                                         \
       return Ret{};                                                            \
@@ -1400,13 +1400,13 @@ template <class T, bool Try> struct cast_f {
       std::string_view s(x);
       T out{};
       if (!parse_value(s, out))
-        SQLC_CAST_FAIL("Conversion Error: Could not convert string '" + std::string(s) + "' to " +
+        CASTQL_CAST_FAIL("Conversion Error: Could not convert string '" + std::string(s) + "' to " +
                        type_name<T>());
       return out;
     } else if constexpr (is_int_v<T> && is_dec_v<X>) {
       __int128 r = rescale(x.v, dec_scale<X>(), 0);
       if (!int_fits<T>(r))
-        SQLC_CAST_FAIL("Conversion Error: Type DECIMAL with value " + to_text(x) +
+        CASTQL_CAST_FAIL("Conversion Error: Type DECIMAL with value " + to_text(x) +
                        " can't be cast because the value is out of range for the destination type " +
                        int_label<T>());
       return T(r);
@@ -1439,13 +1439,13 @@ template <class T, bool Try> struct cast_f {
       if constexpr (!is_signed_int_v<T>)
         ok = ok && r >= 0.0 && r < 2.0 * double(int_max<T>() / 2 + 1);
       if (!ok)
-        SQLC_CAST_FAIL("Conversion Error: Type DOUBLE with value " + to_text(double(x)) +
+        CASTQL_CAST_FAIL("Conversion Error: Type DOUBLE with value " + to_text(double(x)) +
                        " can't be cast because the value is out of range for the destination type " +
                        int_label<T>());
       return static_cast<T>(r);
     } else if constexpr (is_int_v<T> && is_int_v<X>) {
       if (!int_fits<T>(__int128(x)))
-        SQLC_CAST_FAIL("Conversion Error: Type " + int_label<X>() + " with value " + to_text(x) +
+        CASTQL_CAST_FAIL("Conversion Error: Type " + int_label<X>() + " with value " + to_text(x) +
                        " can't be cast because the value is out of range for the destination type " +
                        int_label<T>());
       return T(x);
@@ -1469,7 +1469,7 @@ template <int W, int S, bool Try> struct cast_dec_f {
     __int128 v;
     if constexpr (std::is_convertible_v<X, std::string_view>) {
       if (!parse_decimal(std::string_view(x), S, v))
-        SQLC_CAST_FAIL("Conversion Error: Could not convert string '" +
+        CASTQL_CAST_FAIL("Conversion Error: Could not convert string '" +
                        std::string(std::string_view(x)) + "' to DECIMAL(" + std::to_string(W) +
                        "," + std::to_string(S) + ")");
     } else if constexpr (is_dec_v<X>) {
@@ -1477,7 +1477,7 @@ template <int W, int S, bool Try> struct cast_dec_f {
     } else if constexpr (std::is_floating_point_v<X>) {
       long double r = std::roundl((long double)x * (long double)double(pow10_i128(S)));
       if (!(std::fabs(r) < 1e38L))
-        SQLC_CAST_FAIL("Conversion Error: Could not cast value " + to_text(double(x)) +
+        CASTQL_CAST_FAIL("Conversion Error: Could not cast value " + to_text(double(x)) +
                        " to DECIMAL");
       v = (__int128)r;
     } else {
@@ -1499,11 +1499,11 @@ template <int W, int S, class X> inline std::optional<Dec<S>> try_cast_dec(const
     return std::nullopt;
   return cast_dec_f<W, S, true>{}(val(x));
 }
-#undef SQLC_CAST_FAIL
+#undef CASTQL_CAST_FAIL
 
 // ------------------------------------------------------------------- operators
 
-#define SQLC_LIFT2(name, expr)                                                 \
+#define CASTQL_LIFT2(name, expr)                                                 \
   struct name##_f {                                                            \
     template <class A, class B>                                                \
     auto operator()(const A& a, const B& b) const {                            \
@@ -1515,7 +1515,7 @@ template <int W, int S, class X> inline std::optional<Dec<S>> try_cast_dec(const
   }
 
 // Integer arithmetic raises an error on overflow.
-#define SQLC_ARITH(name, op, builtin, what)                                    \
+#define CASTQL_ARITH(name, op, builtin, what)                                    \
   struct name##_f {                                                            \
     template <class A, class B>                                                \
     auto operator()(const A& a, const B& b) const {                            \
@@ -1534,9 +1534,9 @@ template <int W, int S, class X> inline std::optional<Dec<S>> try_cast_dec(const
     return lift(name##_f{}, a, b);                                             \
   }
 
-SQLC_ARITH(add, +, __builtin_add_overflow, "addition")
-SQLC_ARITH(sub, -, __builtin_sub_overflow, "subtraction")
-SQLC_ARITH(mul, *, __builtin_mul_overflow, "multiplication")
+CASTQL_ARITH(add, +, __builtin_add_overflow, "addition")
+CASTQL_ARITH(sub, -, __builtin_sub_overflow, "subtraction")
+CASTQL_ARITH(mul, *, __builtin_mul_overflow, "multiplication")
 
 // Accumulation for SUM/AVG: integers accumulate in 128 bits (SUM of an
 // integer type is a HUGEINT).
@@ -1575,12 +1575,12 @@ template <class R, class T> inline R sum_out(const T& acc) {
     return R(acc);
   }
 }
-SQLC_LIFT2(eq, a == b)
-SQLC_LIFT2(ne, a != b)
-SQLC_LIFT2(lt, a < b)
-SQLC_LIFT2(le, a <= b)
-SQLC_LIFT2(gt, a > b)
-SQLC_LIFT2(ge, a >= b)
+CASTQL_LIFT2(eq, a == b)
+CASTQL_LIFT2(ne, a != b)
+CASTQL_LIFT2(lt, a < b)
+CASTQL_LIFT2(le, a <= b)
+CASTQL_LIFT2(gt, a > b)
+CASTQL_LIFT2(ge, a >= b)
 
 // `/` always divides as floating point (an INTERVAL by an integer).
 struct fdiv_f {
@@ -1947,29 +1947,29 @@ inline std::optional<std::string> string_agg_sorted(const V& items, std::string_
 
 // ---------------------------------------------------------- more math
 
-#define SQLC_DFN(name, expr)                                                   \
+#define CASTQL_DFN(name, expr)                                                   \
   struct name##_f {                                                            \
     double operator()(double x) const { return expr; }                         \
   };
-SQLC_DFN(ln, std::log(x))
-SQLC_DFN(log10, std::log10(x))
-SQLC_DFN(log2, std::log2(x))
-SQLC_DFN(exp, std::exp(x))
-SQLC_DFN(sin, std::sin(x))
-SQLC_DFN(cos, std::cos(x))
-SQLC_DFN(tan, std::tan(x))
-SQLC_DFN(asin, std::asin(x))
-SQLC_DFN(acos, std::acos(x))
-SQLC_DFN(atan, std::atan(x))
-SQLC_DFN(cot, 1.0 / std::tan(x))
-SQLC_DFN(cbrt, std::cbrt(x))
-SQLC_DFN(degrees, x * 180.0 / 3.14159265358979323846)
-SQLC_DFN(radians, x * 3.14159265358979323846 / 180.0)
-SQLC_DFN(trunc, std::trunc(x))
-SQLC_DFN(gamma, std::tgamma(x))
-SQLC_DFN(lgamma, std::lgamma(x))
+CASTQL_DFN(ln, std::log(x))
+CASTQL_DFN(log10, std::log10(x))
+CASTQL_DFN(log2, std::log2(x))
+CASTQL_DFN(exp, std::exp(x))
+CASTQL_DFN(sin, std::sin(x))
+CASTQL_DFN(cos, std::cos(x))
+CASTQL_DFN(tan, std::tan(x))
+CASTQL_DFN(asin, std::asin(x))
+CASTQL_DFN(acos, std::acos(x))
+CASTQL_DFN(atan, std::atan(x))
+CASTQL_DFN(cot, 1.0 / std::tan(x))
+CASTQL_DFN(cbrt, std::cbrt(x))
+CASTQL_DFN(degrees, x * 180.0 / 3.14159265358979323846)
+CASTQL_DFN(radians, x * 3.14159265358979323846 / 180.0)
+CASTQL_DFN(trunc, std::trunc(x))
+CASTQL_DFN(gamma, std::tgamma(x))
+CASTQL_DFN(lgamma, std::lgamma(x))
 // even(x): away from zero to the next even integer.
-SQLC_DFN(even, ([](double v) {
+CASTQL_DFN(even, ([](double v) {
            double r = v >= 0 ? std::ceil(v) : std::floor(v);
            if (std::fmod(r, 2.0) != 0)
              r += v >= 0 ? 1 : -1;
@@ -2495,20 +2495,20 @@ template <class T> size_t nested_hash(const T& x) {
   }
   return h;
 }
-} // namespace sqlc
-template <class E> struct std::hash<sqlc::List<E>> {
-  size_t operator()(const sqlc::List<E>& x) const { return sqlc::nested_hash(x); }
+} // namespace castql
+template <class E> struct std::hash<castql::List<E>> {
+  size_t operator()(const castql::List<E>& x) const { return castql::nested_hash(x); }
 };
-template <class K, class V> struct std::hash<sqlc::Map<K, V>> {
-  size_t operator()(const sqlc::Map<K, V>& x) const { return sqlc::nested_hash(x); }
+template <class K, class V> struct std::hash<castql::Map<K, V>> {
+  size_t operator()(const castql::Map<K, V>& x) const { return castql::nested_hash(x); }
 };
-template <class N, class... F> struct std::hash<sqlc::Struct<N, F...>> {
-  size_t operator()(const sqlc::Struct<N, F...>& x) const { return sqlc::nested_hash(x); }
+template <class N, class... F> struct std::hash<castql::Struct<N, F...>> {
+  size_t operator()(const castql::Struct<N, F...>& x) const { return castql::nested_hash(x); }
 };
-template <class N> struct std::hash<sqlc::Enum<N>> {
-  size_t operator()(sqlc::Enum<N> x) const { return std::hash<uint32_t>{}(x.code); }
+template <class N> struct std::hash<castql::Enum<N>> {
+  size_t operator()(castql::Enum<N> x) const { return std::hash<uint32_t>{}(x.code); }
 };
-namespace sqlc {
+namespace castql {
 
 // ------------------------------------------------------------ hash tables
 //
@@ -2783,7 +2783,7 @@ std::vector<typename Table::value_type*> merge_tables(const std::vector<Table*>&
 
 // Adaptive aggregation of many groups: a thread's table stops growing at
 // agg_local_max() groups (beyond, it would no longer fit in cache; 32K,
-// SQLC_AGG_LOCAL_MAX overrides it for tests); rows of
+// CASTQL_AGG_LOCAL_MAX overrides it for tests); rows of
 // groups not in it then go to AGG_PARTS buffers by hash, with their
 // position in the input (thread << 40 | row), and are aggregated by
 // partition, in parallel, by merge_spilled.
@@ -3911,7 +3911,7 @@ std::vector<std::string> source_files(std::initializer_list<const char*> pattern
 const std::string& local_file(const std::string& f, const char* compression = "auto");
 // The rows of `sql` run by DuckDB on the database file `db` (read-only),
 // as a temporary Parquet file (removed when the program ends); DuckDB's
-// library is loaded when needed (SQLC_LIBDUCKDB names it).
+// library is loaded when needed (CASTQL_LIBDUCKDB names it).
 const std::string& duckdb_export(const char* db, const char* sql);
 // The raw (percent-decoded) value of Hive partition `key` (a `key=value`
 // directory) in `path`; nullopt if absent or __HIVE_DEFAULT_PARTITION__.
@@ -4165,7 +4165,7 @@ private:
 // The reader decodes the needed columns of one row group at a time into
 // per-row slots; get() reads the current row's slot. The writer buffers a
 // row group (PLAIN encoding, uncompressed) and writes it as one page per
-// column. Both live in sqlc_io.cpp.
+// column. Both live in castql_io.cpp.
 
 namespace pq {
 // Physical types, as numbered by the format.
@@ -5602,7 +5602,7 @@ private:
 // ------------------------------------------------------- nested functions
 //
 // Constructors take the result type R; the `_f` functors run on non-NULL
-// arguments (sqlc::call makes them NULL-propagating).
+// arguments (castql::call makes them NULL-propagating).
 
 template <class R, class... A> R list_value(const A&... a) {
   R r;
@@ -6601,6 +6601,6 @@ template <class Inner, class A> struct distinct_null_agg {
   auto result() const { return inner.result(); }
 };
 
-} // namespace sqlc
+} // namespace castql
 
-#endif // SQLC_RUNTIME_HPP
+#endif // CASTQL_RUNTIME_HPP

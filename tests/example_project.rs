@@ -6,11 +6,11 @@ use std::process::Command;
 #[test]
 fn shop_example_runs() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/shop");
-    let status = Command::new(env!("CARGO_BIN_EXE_sqlc"))
+    let status = Command::new(env!("CARGO_BIN_EXE_castql"))
         .args(["run", "--portable", "-p"])
         .arg(&root)
         .status()
-        .expect("run sqlc");
+        .expect("run castql");
     assert!(status.success());
     // Read by other queries: materialized as Parquet.
     let out = root.join("target/out");
@@ -35,11 +35,11 @@ fn shop_example_runs() {
 
 #[test]
 fn cycles_are_rejected() {
-    let dir = std::env::temp_dir().join(format!("sqlc-cycle-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("castql-cycle-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("queries")).unwrap();
     std::fs::write(dir.join("queries/a.sql"), "SELECT * FROM b").unwrap();
     std::fs::write(dir.join("queries/b.sql"), "SELECT * FROM a").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_sqlc"))
+    let out = Command::new(env!("CARGO_BIN_EXE_castql"))
         .args(["build", "-p"])
         .arg(&dir)
         .output()
@@ -51,12 +51,12 @@ fn cycles_are_rejected() {
 
 #[test]
 fn failing_model_only_skips_downstream() {
-    let dir = std::env::temp_dir().join(format!("sqlc-isolation-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("castql-isolation-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("queries")).unwrap();
     std::fs::write(dir.join("queries/good.sql"), "SELECT 1 AS x").unwrap();
     std::fs::write(dir.join("queries/bad.sql"), "SELECT 'a' + 1 AS y").unwrap();
     std::fs::write(dir.join("queries/after_bad.sql"), "SELECT * FROM bad").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_sqlc"))
+    let out = Command::new(env!("CARGO_BIN_EXE_castql"))
         .args(["run", "--portable", "-p"])
         .arg(&dir)
         .output()
@@ -76,7 +76,7 @@ fn failing_model_only_skips_downstream() {
 /// misplace the split points: its query reruns on one thread.
 #[test]
 fn parallel_matches_sequential() {
-    let dir = std::env::temp_dir().join(format!("sqlc-parallel-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("castql-parallel-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("queries")).unwrap();
     std::fs::create_dir_all(dir.join("seeds")).unwrap();
@@ -133,13 +133,13 @@ fn parallel_matches_sequential() {
         std::fs::write(dir.join(format!("queries/{name}.sql")), sql).unwrap();
     }
     let run = |threads: &str, agg_local_max: &str| {
-        let out = Command::new(env!("CARGO_BIN_EXE_sqlc"))
+        let out = Command::new(env!("CARGO_BIN_EXE_castql"))
             .args(["run", "--portable", "-p"])
             .arg(&dir)
-            .env("SQLC_THREADS", threads)
-            .env("SQLC_MIN_PART_BYTES", "64")
+            .env("CASTQL_THREADS", threads)
+            .env("CASTQL_MIN_PART_BYTES", "64")
             // Small values make grouping and DISTINCT spill to partitions.
-            .env("SQLC_AGG_LOCAL_MAX", agg_local_max)
+            .env("CASTQL_AGG_LOCAL_MAX", agg_local_max)
             .output()
             .unwrap();
         assert!(
@@ -182,7 +182,7 @@ fn parallel_matches_sequential() {
 /// and an input that is not in the declared order is an error.
 #[test]
 fn presorted_inputs_skip_sorts() {
-    let dir = std::env::temp_dir().join(format!("sqlc-presorted-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("castql-presorted-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("queries")).unwrap();
     std::fs::create_dir_all(dir.join("seeds")).unwrap();
@@ -249,14 +249,14 @@ fn presorted_inputs_skip_sorts() {
     for (name, sql, _) in downstream {
         std::fs::write(dir.join(format!("queries/{name}.sql")), sql).unwrap();
     }
-    let sqlc = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_sqlc"))
+    let castql = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_castql"))
             .args(args)
             .arg("-p")
             .arg(&dir)
             .args(["--portable"].iter().filter(|_| args[0] != "explain"))
-            .env("SQLC_THREADS", "3")
-            .env("SQLC_MIN_PART_BYTES", "64")
+            .env("CASTQL_THREADS", "3")
+            .env("CASTQL_MIN_PART_BYTES", "64")
             .output()
             .unwrap();
         assert!(
@@ -266,21 +266,21 @@ fn presorted_inputs_skip_sorts() {
         );
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
-    sqlc(&["run"]);
+    castql(&["run"]);
     // References: the same queries reading the files, which do sort.
     for (name, sql, up) in downstream {
         let path = format!("FROM 'target/out/{up}.parquet' {up}");
         let sql = sql.replace(&format!("FROM {up}"), &path);
         std::fs::write(dir.join(format!("queries/{name}_ref.sql")), sql).unwrap();
     }
-    sqlc(&["run"]);
+    castql(&["run"]);
     for (name, _, _) in downstream {
-        let plan = sqlc(&["explain", name]);
+        let plan = castql(&["explain", name]);
         assert!(
             plan.contains("sort skipped") || plan.contains("presorted"),
             "{name} still sorts:\n{plan}"
         );
-        let reference = sqlc(&["explain", &format!("{name}_ref")]);
+        let reference = castql(&["explain", &format!("{name}_ref")]);
         assert!(!reference.contains("sort skipped") && !reference.contains("presorted"));
         let got = std::fs::read(dir.join(format!("target/out/{name}.csv"))).unwrap();
         let want = std::fs::read(dir.join(format!("target/out/{name}_ref.csv"))).unwrap();

@@ -66,13 +66,13 @@ impl Options {
     }
 }
 
-pub const RUNTIME_HPP: &str = include_str!("../runtime/sqlc_runtime.hpp");
-pub const RUNTIME_CPP: &str = include_str!("../runtime/sqlc_runtime.cpp");
-pub const RUNTIME_IO_CPP: &str = include_str!("../runtime/sqlc_io.cpp");
+pub const RUNTIME_HPP: &str = include_str!("../runtime/castql_runtime.hpp");
+pub const RUNTIME_CPP: &str = include_str!("../runtime/castql_runtime.cpp");
+pub const RUNTIME_IO_CPP: &str = include_str!("../runtime/castql_io.cpp");
 
 /// The runtime, built once per compiler and flags in
 /// `target/runtime/<key>/`: the header, a precompiled header and the object
-/// files of `sqlc_runtime.cpp` and `sqlc_io.cpp`, which every query links.
+/// files of `castql_runtime.cpp` and `castql_io.cpp`, which every query links.
 pub struct Runtime {
     pub key: String,
     dir: PathBuf,
@@ -126,15 +126,15 @@ fn prepare_runtime(project: &Project, opts: &Options) -> Result<Runtime, String>
     let dir = base.join(&key);
     let io = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
     let pch = dir.join(if clang {
-        "sqlc_runtime.hpp.pch"
+        "castql_runtime.hpp.pch"
     } else {
-        "sqlc_runtime.hpp.gch"
+        "castql_runtime.hpp.gch"
     });
     let failed = dir.join("pch.failed");
-    let obj = dir.join("sqlc_runtime.o");
-    let io_obj = dir.join("sqlc_io.o");
+    let obj = dir.join("castql_runtime.o");
+    let io_obj = dir.join("castql_io.o");
     // Every file is written under a temporary name and renamed into place,
-    // so concurrent sqlc processes never see a partial file (their results
+    // so concurrent castql processes never see a partial file (their results
     // are identical).
     let tmp_name = |f: &str| format!(".{f}.{}.tmp", std::process::id());
     let publish = |f: &str, text: &str| -> Result<(), String> {
@@ -161,29 +161,30 @@ fn prepare_runtime(project: &Project, opts: &Options) -> Result<Runtime, String>
     if need_obj || need_pch {
         std::fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
         if need_obj {
-            // Runtimes built for other compilers, flags or sqlc versions.
+            // Runtimes built for other compilers, flags or castql versions.
             for e in std::fs::read_dir(&base).into_iter().flatten().flatten() {
                 if e.file_name().to_string_lossy() != key.as_str() {
                     let _ = std::fs::remove_dir_all(e.path());
                 }
             }
         }
-        publish("sqlc_runtime.hpp", RUNTIME_HPP)?;
-        publish("sqlc_runtime.cpp", RUNTIME_CPP)?;
-        publish("sqlc_io.cpp", RUNTIME_IO_CPP)?;
+        publish("castql_runtime.hpp", RUNTIME_HPP)?;
+        publish("castql_runtime.cpp", RUNTIME_CPP)?;
+        publish("castql_io.cpp", RUNTIME_IO_CPP)?;
         // The object files and the precompiled header are built in parallel.
         // The header is built in place (clang records its path) and is
         // optional: without it, queries just parse the header.
         let (r_obj, r_io, r_pch) = std::thread::scope(|sc| {
-            let h = sc
-                .spawn(|| need_pch.then(|| build("sqlc_runtime.hpp", &pch, &["-x", "c++-header"])));
-            let io = sc.spawn(|| need_obj.then(|| build("sqlc_io.cpp", &io_obj, &["-c"])));
-            let o = need_obj.then(|| build("sqlc_runtime.cpp", &obj, &["-c"]));
+            let h = sc.spawn(|| {
+                need_pch.then(|| build("castql_runtime.hpp", &pch, &["-x", "c++-header"]))
+            });
+            let io = sc.spawn(|| need_obj.then(|| build("castql_io.cpp", &io_obj, &["-c"])));
+            let o = need_obj.then(|| build("castql_runtime.cpp", &obj, &["-c"]));
             (o, io.join().unwrap(), h.join().unwrap())
         });
         for r in [r_obj, r_io] {
             if let Some(Err(e)) = r {
-                return Err(format!("building the sqlc runtime failed:\n{e}"));
+                return Err(format!("building the castql runtime failed:\n{e}"));
             }
         }
         if let Some(Err(_)) = r_pch {
@@ -195,7 +196,7 @@ fn prepare_runtime(project: &Project, opts: &Options) -> Result<Runtime, String>
     } else if clang {
         vec!["-include-pch".into(), pch.display().to_string()]
     } else {
-        vec!["-Winvalid-pch".into()] // gcc finds sqlc_runtime.hpp.gch itself
+        vec!["-Winvalid-pch".into()] // gcc finds castql_runtime.hpp.gch itself
     };
     let link_args = if opts.static_link {
         link_mode(&dir, opts, &flags)?
@@ -411,7 +412,7 @@ pub fn build(
                 // library dynamically.
                 let mut flags = flags.clone();
                 let mut src = format!("{stamp}{}", g.cpp);
-                let duck = g.cpp.contains("sqlc::duckdb_export(")
+                let duck = g.cpp.contains("castql::duckdb_export(")
                     || g.cpp.contains("json_serialize_sql_f");
                 if duck && flags.iter().any(|f| f == "-static") {
                     flags.retain(|f| f != "-static");
@@ -490,7 +491,7 @@ fn compile_one(
         let stderr = String::from_utf8_lossy(&output.stderr);
         let excerpt: Vec<&str> = stderr.lines().take(30).collect();
         return Err(format!(
-            "{name}: C++ compilation failed (this is a bug in sqlc):\n{}",
+            "{name}: C++ compilation failed (this is a bug in castql):\n{}",
             excerpt.join("\n")
         ));
     }
@@ -525,7 +526,7 @@ pub fn run(project: &Project, order: &[String], opts: &Options) -> Result<(), St
         for chunk in wave.chunks(jobs) {
             // Queries running at the same time share the cores (unless the
             // user chose a thread count).
-            let threads = std::env::var_os("SQLC_THREADS").is_none().then(|| {
+            let threads = std::env::var_os("CASTQL_THREADS").is_none().then(|| {
                 let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
                 (cores / chunk.len()).max(1)
             });
@@ -620,7 +621,7 @@ fn execute(
     let mut cmd = Command::new(bin);
     cmd.current_dir(root);
     if let Some(t) = threads {
-        cmd.env("SQLC_THREADS", t.to_string());
+        cmd.env("CASTQL_THREADS", t.to_string());
     }
     let Some(file) = file else {
         // A script: it prints the rows its last statement affected.

@@ -152,7 +152,7 @@ query nest_map_dup_key error
 SELECT MAP {'a': 1, 'a': 2} AS m
 
 # Nested Parquet: DuckDB's files, pyarrow's (several row groups, data
-# page v2, zstd, required members), and sqlc's own intermediate files.
+# page v2, zstd, required members), and castql's own intermediate files.
 
 query nest_pq_read
 SELECT * FROM pq_nest
@@ -222,7 +222,7 @@ SELECT unnest([{'a': [1], 'b': 2}, {'a': [], 'b': 3}], recursive := true)
 query nest_unnest_max_depth
 SELECT unnest([[[1], [2]], [[3]]], max_depth := 2) AS v
 
-# sqlc stores INTERVALs in 16 bytes (lossless); DuckDB sees those inside
+# castql stores INTERVALs in 16 bytes (lossless); DuckDB sees those inside
 # lists as BLOBs, so only the query reading them back is compared.
 query nest_pq_interval_base xfail
 SELECT [INTERVAL 1 DAY, INTERVAL '2 hours 3 minutes', NULL] AS iv, {'d': INTERVAL 3 MONTH} AS s

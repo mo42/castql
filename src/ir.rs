@@ -115,11 +115,11 @@ pub enum Func {
     DayName,
     /// Internal: the value of a nullable expression known not to be NULL.
     Unwrap,
-    /// A runtime functor `sqlc::{name}_f`, NULL if any argument is NULL.
+    /// A runtime functor `castql::{name}_f`, NULL if any argument is NULL.
     Rt(&'static str),
     /// A runtime functor that keeps a per-call-site regex cache.
     Regex(&'static str),
-    /// A variadic runtime template `sqlc::{name}<R>(args...)` that decides
+    /// A variadic runtime template `castql::{name}<R>(args...)` that decides
     /// NULL handling itself (`greatest`, `least`, `concat_ws`).
     RtVar(&'static str),
     /// TRUNC of a DECIMAL.
@@ -151,7 +151,7 @@ pub enum AggKind {
     Max,
     /// `string_agg(x, sep [ORDER BY ...])`
     StringAgg,
-    /// A runtime aggregate state `sqlc::{name}_agg<R, A...>` (see the
+    /// A runtime aggregate state `castql::{name}_agg<R, A...>` (see the
     /// runtime's "aggregate states").
     Rt(&'static str),
 }
@@ -205,9 +205,9 @@ impl Part {
         })
     }
 
-    /// The runtime's `sqlc::part` enumerator.
+    /// The runtime's `castql::part` enumerator.
     pub fn cpp(&self) -> String {
-        format!("sqlc::part::{}", format!("{self:?}").to_lowercase())
+        format!("castql::part::{}", format!("{self:?}").to_lowercase())
     }
 }
 

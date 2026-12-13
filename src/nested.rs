@@ -1,6 +1,6 @@
 //! Typing rules for LIST, STRUCT and MAP values: literals, subscripts and
 //! the list / map / struct functions. The runtime side
-//! is in sqlc_runtime.hpp ("nested types", "nested functions").
+//! is in castql_runtime.hpp ("nested types", "nested functions").
 
 use crate::functions::{cast, type_err};
 use crate::ir::{Expr, ExprKind, Func, Lit};
@@ -15,7 +15,7 @@ fn call(f: Func, args: Vec<Expr>, ty: Ty) -> Expr {
     }
 }
 
-/// NULL-propagating runtime functor `sqlc::{name}_f`.
+/// NULL-propagating runtime functor `castql::{name}_f`.
 fn rt(name: &'static str, args: Vec<Expr>, base: Base) -> Expr {
     let n = args.iter().any(|a| a.ty.nullable);
     call(Func::Rt(name), args, Ty::new(base, n))

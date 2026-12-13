@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generates the Unicode case mapping tables of runtime/sqlc_runtime.cpp
+"""Generates the Unicode case mapping tables of runtime/castql_runtime.cpp
 from DuckDB itself, so that upper() / lower() match it exactly.
 
     pip install duckdb

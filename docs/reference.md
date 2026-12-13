@@ -1,9 +1,9 @@
-# sqlc reference
+# castql reference
 
 Details behind the [README](../README.md). The SQL itself is DuckDB's: for
 syntax, functions and file options, see the
 [DuckDB documentation](https://duckdb.org/docs/stable/sql/introduction).
-This page covers what is specific to `sqlc`.
+This page covers what is specific to `castql`.
 
 ## Projects
 ```text
@@ -21,20 +21,20 @@ FROM orders o                                -- a seed or another query
 JOIN 'data/customers.parquet' c ON c.id = o.customer_id
 WHERE o.day >= '2024-01-01'
 ```
-`sqlc` finds these references, orders the queries by them and rejects
+`castql` finds these references, orders the queries by them and rejects
 cycles (`dependency cycle detected: a -> b -> a`).
 
 ```sh
-sqlc run   -p examples/shop                     # build what changed, run everything
-sqlc run   -p examples/shop customer_revenue    # one query and what it reads
-sqlc build -p examples/shop                     # compile only
-sqlc graph -p examples/shop                     # order, dependencies, schemas
-sqlc emit  -p examples/shop order_lines         # the generated C++
-sqlc explain -p examples/shop order_lines       # the optimized plan
-sqlc clean -p examples/shop
+castql run   -p examples/shop                     # build what changed, run everything
+castql run   -p examples/shop customer_revenue    # one query and what it reads
+castql build -p examples/shop                     # compile only
+castql graph -p examples/shop                     # order, dependencies, schemas
+castql emit  -p examples/shop order_lines         # the generated C++
+castql explain -p examples/shop order_lines       # the optimized plan
+castql clean -p examples/shop
 ```
 ```text
-$ sqlc run -p examples/shop
+$ castql run -p examples/shop
 [1/6] OK    stg_orders                            8 rows       1 ms
 [2/6] OK    order_lines                           7 rows       1 ms
 ...
@@ -91,7 +91,7 @@ SELECT count(*) FROM items
   hidden staging file next to its table, and the files move into place at
   the end. Every statement rewrites its whole table, so an `INSERT` costs as
   much as reading and writing the file.
-- Without a final `SELECT`, `sqlc run` shows the rows the last statement
+- Without a final `SELECT`, `castql run` shows the rows the last statement
   affected.
 
 ## Inputs
@@ -124,7 +124,7 @@ up as long as their columns fit.
   keep passwords in `PGPASSWORD`, `~/.pgpass` and the like.
 - Libraries for databases, ICU collations and some Parquet codecs are
   loaded when a program needs them. Programs that read DuckDB files (or call
-  `json_serialize_sql`) link dynamically; `SQLC_LIBDUCKDB` names the library
+  `json_serialize_sql`) link dynamically; `CASTQL_LIBDUCKDB` names the library
   if it is not found.
 
 ## Types
@@ -147,7 +147,7 @@ Times with zones use the `TZ` environment variable of the running program,
 else `/etc/localtime`.
 
 ## SQL
-`sqlc` handles queries (`SELECT`, `WITH [RECURSIVE]`, `VALUES`, set
+`castql` handles queries (`SELECT`, `WITH [RECURSIVE]`, `VALUES`, set
 operations) and the script statements above. That includes all joins but
 `ASOF` and `POSITIONAL` (`LATERAL`, `SEMI` and `ANTI` work), correlated subqueries,
 `GROUP BY` with `GROUPING SETS` / `ROLLUP` / `CUBE`, window functions with
@@ -159,15 +159,15 @@ all frame types, `QUALIFY`, star expressions (`* EXCLUDE (…)`,
 Most [functions](https://duckdb.org/docs/stable/sql/functions/overview)
 work: text, regular expressions, math, dates and times, lists, structs,
 maps, JSON, BLOBs and enums, and some 40 aggregates (with `DISTINCT`,
-`FILTER` and `ORDER BY`). To see what a query uses that `sqlc` lacks, run
-`sqlc build`: unsupported SQL is a compile error that names it.
+`FILTER` and `ORDER BY`). To see what a query uses that `castql` lacks, run
+`castql build`: unsupported SQL is a compile error that names it.
 
 ## How queries run
 A program uses all cores. Each thread reads a contiguous part of the input
 (CSV byte ranges, Parquet row groups) through the query's pipeline into its
 own state, and the states are merged in file order. So the result is the
 same on any number of threads, down to the row order (only the last digits
-of floating-point sums can differ). `SQLC_THREADS=n` sets the number of
+of floating-point sums can differ). `CASTQL_THREADS=n` sets the number of
 threads.
 
 - Hash tables use open addressing and keep groups in the order first
@@ -176,7 +176,7 @@ threads.
 - Sorts are parallel radix sorts, directly on the rows when they are small
   and of fixed size.
 - The compiler knows the order of a query's output from its `ORDER BY`. A
-  later sort or window that needs that order is skipped (`sqlc explain`
+  later sort or window that needs that order is skipped (`castql explain`
   shows `sort skipped`); the program still checks the order and fails if
   the input file was changed.
 
@@ -191,7 +191,7 @@ Compilation runs in stages, each in its own module:
    decorrelated here (Neumann & Kemper, BTW 2015). `src/collate.rs` rewrites
    collated comparisons to collation keys.
 3. `src/ir.rs` is the logical plan, typed, with the order its rows come out
-   in. `sqlc explain` prints it.
+   in. `castql explain` prints it.
 4. `src/optimizer.rs` inlines CTEs, folds constants, pushes filters down,
    turns outer joins into inner ones where it can, prunes columns and skips
    redundant sorts.
@@ -206,7 +206,7 @@ table's new contents. `src/source.rs` resolves inputs (the place to add a
 new kind); `src/types.rs`, `src/parquet.rs`, `src/json.rs`, `src/xlsx.rs` and
 the database modules work out schemas; `src/driver.rs` compiles and runs.
 
-The runtime in `runtime/` is embedded in `sqlc`: a header with the templates
+The runtime in `runtime/` is embedded in `castql`: a header with the templates
 and hot functions, and two `.cpp` files that are compiled once per compiler
 into `target/runtime/` and linked into every program. Compiling a query
 takes about 0.2–1 s.
@@ -218,7 +218,7 @@ pip install duckdb
 python3 tests/duckdb/run.py [-v] [-k name]   # conformance tests
 ```
 The conformance tests run the queries in `tests/duckdb/corpus/*.sql`
-through `sqlc` and through DuckDB and compare the results; 1096 of 1097
-agree. `SQLC_THREADS=4 SQLC_MIN_PART_BYTES=1` splits even tiny files across
+through `castql` and through DuckDB and compare the results; 1096 of 1097
+agree. `CASTQL_THREADS=4 CASTQL_MIN_PART_BYTES=1` splits even tiny files across
 threads. Tests on PostgreSQL and MariaDB start private servers when their
 programs are installed, and are skipped otherwise.

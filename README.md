@@ -1,11 +1,12 @@
-# sqlc
+# castql
 
-`sqlc` compiles SQL queries into small native programs. Each query becomes
-a C++ program that reads its inputs (CSV, Parquet, JSON, Excel, SQLite,
-PostgreSQL, MySQL, …), runs the query on all cores and writes the result.
-A project is a folder of queries that can read each other's results: `sqlc`
-runs them in dependency order and recompiles only what changed. Types are
-checked when a query compiles, before anything runs.
+`castql` builds and runs pipelines of SQL queries. A project is a folder of
+queries that read files, databases and each other's results; `castql` runs
+them in dependency order. Each query is cast into a small native program
+that reads its inputs (CSV, Parquet, JSON, Excel, SQLite, PostgreSQL,
+MySQL, …), runs on all cores and writes its result. Only what changed is
+recompiled, and types are checked when a query compiles, before anything
+runs.
 
 The SQL dialect is [DuckDB's](https://duckdb.org/docs/stable/sql/introduction),
 and the conformance tests compare every result with DuckDB's (1096 of 1097
@@ -15,8 +16,8 @@ tests agree).
 ```sh
 cargo build --release      # needs a C++20 compiler (GCC or Clang)
 
-sqlc run -p examples/shop                 # compile what changed, run every query
-sqlc emit -p examples/shop order_lines    # show the generated C++
+castql run -p examples/shop                 # compile what changed, run every query
+castql emit -p examples/shop order_lines    # show the generated C++
 ```
 A project holds input files in `seeds/` and queries in `queries/*.sql`, one
 per file, named by the file. A query reads seeds and other queries by name
@@ -34,13 +35,9 @@ their own. A query file may also write tables with `CREATE TABLE`, `INSERT`,
 
 ## Performance
 Seconds per query over a 10M-row CSV file (420 MB), best of three runs, on
-an 8-thread laptop (i5-1135G7), against DuckDB 2.0.1 running
-`COPY (query) TO 'out.csv'` from Python. The comparison favors `sqlc`:
-compiling a query (0.2–1 s) is not counted, and its programs know the
-file's schema in advance, while DuckDB detects it on every run. One machine
-and one data set, so take the numbers as a rough indication.
+an 8-thread laptop (i5-1135G7).
 
-| Query | sqlc, 1 thread | sqlc, 8 threads | DuckDB, 1 thread | DuckDB, 8 threads |
+| Query | castql, 1 thread | castql, 8 threads | DuckDB, 1 thread | DuckDB, 8 threads |
 |---|--:|--:|--:|--:|
 | `count(*)` | 0.16 | 0.08 | 1.09 | 0.30 |
 | filter, sum | 0.29 | 0.11 | 1.25 | 0.42 |
@@ -61,5 +58,5 @@ and one data set, so take the numbers as a rough indication.
 - No database: tables are files, and there are no views, indexes or
   transactions
 - No spilling to disk: data must fit in memory
-- Every query is compiled before it runs, so `sqlc` is not for interactive
+- Every query is compiled before it runs, so `castql` is not for interactive
   use

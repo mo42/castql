@@ -753,7 +753,7 @@ fn rewrite_unnest(f: &TableFactor, lateral: bool) -> R<Option<TableFactor>> {
         sel.join(", "),
         quote(t)
     );
-    let stmts = sqlparser::parser::Parser::parse_sql(&crate::dialect::SqlcDialect, &sql)
+    let stmts = sqlparser::parser::Parser::parse_sql(&crate::dialect::CastqlDialect, &sql)
         .map_err(|e| format!("internal: {e}: {sql}"))?;
     let Some(ast::Statement::Query(q)) = stmts.into_iter().next() else {
         return Err(format!("internal: {sql}"));
@@ -6544,7 +6544,7 @@ pub fn bind_write(w: &WriteStmt, t: &TableInfo, key: &str, cat: &Catalog) -> R<P
             let names = dedup_names(rel.names);
             let out = rel.plan.output();
             let mut exprs: Vec<(ColId, Expr)> = out.iter().map(|c| (*c, b.col_expr(*c))).collect();
-            let f = b.new_col("__sqlc_flag", Ty::non_null(Base::Bool));
+            let f = b.new_col("__castql_flag", Ty::non_null(Base::Bool));
             exprs.push((f, Expr::lit(Lit::Bool(true), Ty::non_null(Base::Bool))));
             let plan = Plan::Project {
                 input: Box::new(rel.plan),
@@ -6559,7 +6559,7 @@ pub fn bind_write(w: &WriteStmt, t: &TableInfo, key: &str, cat: &Catalog) -> R<P
                 .iter()
                 .map(|c| b.new_col(&c.name, c.ty))
                 .collect();
-            cols.push(b.new_col("__sqlc_flag", Ty::non_null(Base::Bool)));
+            cols.push(b.new_col("__castql_flag", Ty::non_null(Base::Bool)));
             (
                 Plan::Values { rows: vec![], cols },
                 t.schema.cols.iter().map(|c| c.name.clone()).collect(),
@@ -6576,15 +6576,18 @@ pub fn bind_write(w: &WriteStmt, t: &TableInfo, key: &str, cat: &Catalog) -> R<P
             from,
             selection,
         } => {
-            let mut sql = format!("SELECT *, {} AS __sqlc_p", pred(from, selection.is_some()));
+            let mut sql = format!(
+                "SELECT *, {} AS __castql_p",
+                pred(from, selection.is_some())
+            );
             for (k, _) in set.iter().enumerate() {
                 if from.is_empty() {
-                    sql += &format!(", (__sqlc_e{k}) AS __sqlc_e{k}");
+                    sql += &format!(", (__castql_e{k}) AS __castql_e{k}");
                 } else {
                     sql +=
                         &format!(
-                        ", (SELECT __sqlc_e{k} FROM __sqlc_from WHERE {} LIMIT 1) AS __sqlc_e{k}",
-                        if selection.is_some() { "__sqlc_w" } else { "true" }
+                        ", (SELECT __castql_e{k} FROM __castql_from WHERE {} LIMIT 1) AS __castql_e{k}",
+                        if selection.is_some() { "__castql_w" } else { "true" }
                     );
                 }
             }
@@ -6592,10 +6595,10 @@ pub fn bind_write(w: &WriteStmt, t: &TableInfo, key: &str, cat: &Catalog) -> R<P
             let mut exprs: Vec<(String, ast::Expr)> = set
                 .iter()
                 .enumerate()
-                .map(|(k, (_, e))| (format!("__sqlc_e{k}"), (*e).clone()))
+                .map(|(k, (_, e))| (format!("__castql_e{k}"), (*e).clone()))
                 .collect();
             if let Some(s) = selection {
-                exprs.push(("__sqlc_w".into(), (*s).clone()));
+                exprs.push(("__castql_w".into(), (*s).clone()));
             }
             let q = template(&sql, &exprs, from)?;
             let rel = b.query(&q)?;
@@ -6624,7 +6627,7 @@ pub fn bind_write(w: &WriteStmt, t: &TableInfo, key: &str, cat: &Catalog) -> R<P
                 ex.push((b.new_col(&c.name, e.ty), e));
             }
             let f = flag(p);
-            ex.push((b.new_col("__sqlc_flag", f.ty), f));
+            ex.push((b.new_col("__castql_flag", f.ty), f));
             let plan = Plan::Project {
                 input: Box::new(rel.plan),
                 exprs: ex,
@@ -6637,13 +6640,13 @@ pub fn bind_write(w: &WriteStmt, t: &TableInfo, key: &str, cat: &Catalog) -> R<P
             selection,
         } => {
             let sql = format!(
-                "SELECT *, {} AS __sqlc_p FROM {target}{}",
+                "SELECT *, {} AS __castql_p FROM {target}{}",
                 pred(using, selection.is_some()),
                 alias_sql(alias)
             );
             let exprs: Vec<(String, ast::Expr)> = selection
                 .iter()
-                .map(|s| ("__sqlc_w".to_string(), (*s).clone()))
+                .map(|s| ("__castql_w".to_string(), (*s).clone()))
                 .collect();
             let q = template(&sql, &exprs, using)?;
             let rel = b.query(&q)?;
@@ -6658,7 +6661,7 @@ pub fn bind_write(w: &WriteStmt, t: &TableInfo, key: &str, cat: &Catalog) -> R<P
             let mut ex: Vec<(ColId, Expr)> =
                 out[..n].iter().map(|c| (*c, b.col_expr(*c))).collect();
             let f = flag(p);
-            ex.push((b.new_col("__sqlc_flag", f.ty), f));
+            ex.push((b.new_col("__castql_flag", f.ty), f));
             let plan = Plan::Project {
                 input: Box::new(rel.plan),
                 exprs: ex,
@@ -6689,11 +6692,11 @@ pub fn bind_write(w: &WriteStmt, t: &TableInfo, key: &str, cat: &Catalog) -> R<P
                 ty,
             };
         }
-        let name = names.get(i).map_or("__sqlc_flag", |s| s.as_str());
+        let name = names.get(i).map_or("__castql_flag", |s| s.as_str());
         ex.push((b.new_col(name, e.ty), e));
     }
     let mut names = names;
-    names.push("__sqlc_flag".into());
+    names.push("__castql_flag".into());
     Ok(Program {
         cols: b.cols,
         sources: b.sources,
@@ -6713,11 +6716,11 @@ pub fn bind_write(w: &WriteStmt, t: &TableInfo, key: &str, cat: &Catalog) -> R<P
 /// The predicate column of an UPDATE or DELETE: WHERE, or with FROM /
 /// USING whether a row of those matches.
 fn pred(from: &[TableWithJoins], filter: bool) -> String {
-    let w = if filter { "__sqlc_w" } else { "true" };
+    let w = if filter { "__castql_w" } else { "true" };
     if from.is_empty() {
         format!("({w})")
     } else {
-        format!("EXISTS (SELECT 1 FROM __sqlc_from WHERE {w})")
+        format!("EXISTS (SELECT 1 FROM __castql_from WHERE {w})")
     }
 }
 
@@ -6740,11 +6743,11 @@ fn flag(p: Expr) -> Expr {
 }
 
 /// Parses `sql` and puts the given expressions in place of identifiers of
-/// their names, and `from` in place of `FROM __sqlc_from`.
+/// their names, and `from` in place of `FROM __castql_from`.
 fn template(sql: &str, exprs: &[(String, ast::Expr)], from: &[TableWithJoins]) -> R<Box<Query>> {
     use sqlparser::ast::{VisitMut, VisitorMut};
     use std::ops::ControlFlow;
-    let stmts = sqlparser::parser::Parser::parse_sql(&crate::dialect::SqlcDialect, sql)
+    let stmts = sqlparser::parser::Parser::parse_sql(&crate::dialect::CastqlDialect, sql)
         .map_err(|e| format!("internal: {e}: {sql}"))?;
     let Some(ast::Statement::Query(mut q)) = stmts.into_iter().next() else {
         return Err(format!("internal: not a query: {sql}"));
@@ -6757,7 +6760,7 @@ fn template(sql: &str, exprs: &[(String, ast::Expr)], from: &[TableWithJoins]) -
         type Break = ();
         fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
             if let SetExpr::Select(s) = q.body.as_mut() {
-                let named = |t: &TableWithJoins| matches!(&t.relation, TableFactor::Table { name, .. } if name.to_string() == "__sqlc_from");
+                let named = |t: &TableWithJoins| matches!(&t.relation, TableFactor::Table { name, .. } if name.to_string() == "__castql_from");
                 if s.from.len() == 1 && named(&s.from[0]) {
                     s.from = self.from.to_vec();
                 }
@@ -6819,7 +6822,7 @@ impl Binder<'_> {
         let old = self.query(&old)?;
         let new = match src {
             Some(q) => self.query(q)?,
-            None => self.query(&*template("SELECT 1 AS __sqlc_one", &[], &[])?)?,
+            None => self.query(&*template("SELECT 1 AS __castql_one", &[], &[])?)?,
         };
         let new_out = new.plan.output();
         // Per table column: the new rows' column, if any.
@@ -6891,14 +6894,14 @@ impl Binder<'_> {
         }
         let bt = Ty::non_null(Base::Bool);
         old_ex.push((
-            self.new_col("__sqlc_flag", bt),
+            self.new_col("__castql_flag", bt),
             Expr::lit(Lit::Bool(false), bt),
         ));
         new_ex.push((
-            self.new_col("__sqlc_flag", bt),
+            self.new_col("__castql_flag", bt),
             Expr::lit(Lit::Bool(true), bt),
         ));
-        cols.push(self.new_col("__sqlc_flag", bt));
+        cols.push(self.new_col("__castql_flag", bt));
         let plan = Plan::Union {
             inputs: vec![
                 Plan::Project {

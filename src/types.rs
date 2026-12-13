@@ -481,22 +481,22 @@ impl Base {
             Base::Float => "double".into(),
             Base::Text | Base::Null | Base::Json => "std::string".into(),
             Base::Bool => "bool".into(),
-            Base::Date => "sqlc::Date".into(),
-            Base::Time => "sqlc::Time".into(),
-            Base::TimeTz => "sqlc::TimeTz".into(),
+            Base::Date => "castql::Date".into(),
+            Base::Time => "castql::Time".into(),
+            Base::TimeTz => "castql::TimeTz".into(),
             Base::Blob => "std::string".into(),
-            Base::Timestamp => "sqlc::Timestamp".into(),
-            Base::TimestampTz => "sqlc::TimestampTz".into(),
-            Base::Interval => "sqlc::Interval".into(),
-            Base::Decimal(_, s) => format!("sqlc::Dec<{s}>"),
-            Base::List(_) => format!("sqlc::List<{}>", self.elem().unwrap().cpp()),
+            Base::Timestamp => "castql::Timestamp".into(),
+            Base::TimestampTz => "castql::TimestampTz".into(),
+            Base::Interval => "castql::Interval".into(),
+            Base::Decimal(_, s) => format!("castql::Dec<{s}>"),
+            Base::List(_) => format!("castql::List<{}>", self.elem().unwrap().cpp()),
             Base::Struct(_) => {
                 let f = self.fields().unwrap();
                 let names: Vec<String> =
                     f.iter().map(|(n, _)| crate::codegen::cpp_str(n)).collect();
                 let tys: Vec<String> = f.iter().map(|(_, t)| t.cpp()).collect();
                 format!(
-                    "sqlc::Struct<sqlc::Names<{}>{}{}>",
+                    "castql::Struct<castql::Names<{}>{}{}>",
                     names.join(", "),
                     if tys.is_empty() { "" } else { ", " },
                     tys.join(", ")
@@ -504,7 +504,7 @@ impl Base {
             }
             Base::Map(_) => {
                 let (k, v) = self.map_kv().unwrap();
-                format!("sqlc::Map<{}, {}>", k.cpp(), v.cpp())
+                format!("castql::Map<{}, {}>", k.cpp(), v.cpp())
             }
             Base::Enum(_) => {
                 let names: Vec<String> = self
@@ -513,7 +513,7 @@ impl Base {
                     .iter()
                     .map(|n| crate::codegen::cpp_str(n))
                     .collect();
-                format!("sqlc::Enum<sqlc::Names<{}>>", names.join(", "))
+                format!("castql::Enum<castql::Names<{}>>", names.join(", "))
             }
         }
     }
@@ -831,8 +831,8 @@ pub fn is_bool_literal(s: &str) -> bool {
 /// BOOLEAN < BIGINT < DOUBLE < DATE < TIMESTAMP < TEXT that fits every
 /// non-empty value (dates and timestamps in ISO 8601 form).
 /// `infer_csv_schema`, cached on disk in `cache_dir`. An entry is keyed by
-/// the file's path, size and modification time, and by the sqlc binary
-/// (so a new sqlc with other inference rules never reuses old entries).
+/// the file's path, size and modification time, and by the castql binary
+/// (so a new castql with other inference rules never reuses old entries).
 pub fn infer_csv_schema(path: &Path, opts: &crate::source::CsvOpts) -> Result<Schema, String> {
     let err = |e: &dyn std::fmt::Display| format!("{}: {}", path.display(), e);
     let mut b = csv::ReaderBuilder::new();
@@ -1077,7 +1077,7 @@ mod tests {
 
     #[test]
     fn schema_cache_invalidates() {
-        let dir = std::env::temp_dir().join(format!("sqlc-cache-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("castql-cache-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("t.csv");
         let cache = dir.join("schemas");
@@ -1118,7 +1118,7 @@ mod tests {
 
     #[test]
     fn infer_temporal() {
-        let dir = std::env::temp_dir().join(format!("sqlc-infer-t-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("castql-infer-t-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("t.csv");
         std::fs::write(
@@ -1143,7 +1143,7 @@ mod tests {
 
     #[test]
     fn infer() {
-        let dir = std::env::temp_dir().join(format!("sqlc-infer-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("castql-infer-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("t.csv");
         std::fs::write(&p, "a,b,c,d,e\n1,1.5,x,true,\n2,2,\"y,z\",false,\n").unwrap();

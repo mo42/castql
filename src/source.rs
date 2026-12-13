@@ -192,14 +192,14 @@ impl Format {
     /// The runtime class reading this format.
     pub fn reader_cpp(self) -> &'static str {
         match self {
-            Format::Csv => "sqlc::CsvReader",
-            Format::Parquet => "sqlc::ParquetReader",
-            Format::Sqlite => "sqlc::SqliteReader",
-            Format::Xlsx => "sqlc::CsvReader",
-            Format::Json => "sqlc::JsonReader",
-            Format::Postgres => "sqlc::PgReader",
-            Format::Mysql => "sqlc::MyReader",
-            Format::DuckDb => "sqlc::ParquetReader",
+            Format::Csv => "castql::CsvReader",
+            Format::Parquet => "castql::ParquetReader",
+            Format::Sqlite => "castql::SqliteReader",
+            Format::Xlsx => "castql::CsvReader",
+            Format::Json => "castql::JsonReader",
+            Format::Postgres => "castql::PgReader",
+            Format::Mysql => "castql::MyReader",
+            Format::DuckDb => "castql::ParquetReader",
         }
     }
 }
@@ -870,7 +870,7 @@ pub fn remote_glob(pattern: &str) -> Result<Vec<String>, String> {
 }
 
 /// Infers the schema of a local file, cached in `cache_dir` by path, size,
-/// modification time, CSV options and sqlc build.
+/// modification time, CSV options and castql build.
 pub fn infer_schema(
     path: &Path,
     format: Format,

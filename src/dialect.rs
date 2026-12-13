@@ -1,4 +1,4 @@
-//! The SQL dialect sqlc parses: sqlparser's DuckDB dialect, plus DuckDB
+//! The SQL dialect castql parses: sqlparser's DuckDB dialect, plus DuckDB
 //! syntax that sqlparser does not handle (yet):
 //!
 //! - `x ** y` and `x ^ y`: power (sqlparser reads `^` as XOR), binding
@@ -27,7 +27,7 @@ use sqlparser::tokenizer::Token;
 use std::any::TypeId;
 
 #[derive(Debug, Default, Clone, Copy)]
-pub struct SqlcDialect;
+pub struct CastqlDialect;
 
 /// `^` and `**`: above `*` and `/` (40), below `::` (50).
 const POWER_PREC: u8 = 45;
@@ -186,7 +186,7 @@ fn is_word(t: &Token, k: Keyword) -> bool {
     matches!(t, Token::Word(w) if w.keyword == k)
 }
 
-impl SqlcDialect {
+impl CastqlDialect {
     fn is_power(&self, p: &Parser) -> bool {
         match &p.peek_token_ref().token {
             Token::Caret => true,
@@ -196,7 +196,7 @@ impl SqlcDialect {
     }
 }
 
-impl Dialect for SqlcDialect {
+impl Dialect for CastqlDialect {
     fn dialect(&self) -> TypeId {
         TypeId::of::<DuckDbDialect>()
     }
@@ -449,15 +449,15 @@ impl Dialect for SqlcDialect {
 
 /// The window frame's `EXCLUDE` clause, which sqlparser does not parse:
 /// `OVER (... EXCLUDE CURRENT ROW | GROUP | TIES | NO OTHERS)` becomes a
-/// marker base-window name, `OVER (__sqlc_x_<kind> ...)` (or, if the spec
-/// names a base window `w`, `__sqlc_x_<kind>__w`), which the binder reads
+/// marker base-window name, `OVER (__castql_x_<kind> ...)` (or, if the spec
+/// names a base window `w`, `__castql_x_<kind>__w`), which the binder reads
 /// back (`frame_exclude`).
 pub fn rewrite_frame_exclude(sql: &str) -> String {
     use sqlparser::tokenizer::Tokenizer;
     if !sql.to_ascii_lowercase().contains("exclude") {
         return sql.to_string();
     }
-    let Ok(toks) = Tokenizer::new(&SqlcDialect, sql).tokenize_with_location() else {
+    let Ok(toks) = Tokenizer::new(&CastqlDialect, sql).tokenize_with_location() else {
         return sql.to_string();
     };
     // Byte offset of a (line, column) location (columns count chars).
@@ -542,11 +542,11 @@ pub fn rewrite_frame_exclude(sql: &str) -> String {
                         {
                             let s = offset(&toks[f].span.start);
                             let e = toks.get(f + 1).map_or(sql.len(), |t| offset(&t.span.start));
-                            edits.push((s, e, format!("__sqlc_x_{kind}__{} ", w.value)));
+                            edits.push((s, e, format!("__castql_x_{kind}__{} ", w.value)));
                         }
                         _ => {
                             let p = offset(&toks[sig[lp]].span.start) + 1;
-                            edits.push((p, p, format!("__sqlc_x_{kind} ")));
+                            edits.push((p, p, format!("__castql_x_{kind} ")));
                         }
                     }
                     n += len;
@@ -567,7 +567,7 @@ pub fn rewrite_frame_exclude(sql: &str) -> String {
 
 /// The EXCLUDE kind and base window name encoded by `rewrite_frame_exclude`.
 pub fn frame_exclude(name: &str) -> Option<(&str, Option<&str>)> {
-    let rest = name.strip_prefix("__sqlc_x_")?;
+    let rest = name.strip_prefix("__castql_x_")?;
     for kind in ["current_row", "group", "ties", "no_others"] {
         if let Some(r) = rest.strip_prefix(kind) {
             return Some((kind, r.strip_prefix("__")));
