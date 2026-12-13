@@ -5,7 +5,7 @@
 use crate::temporal;
 use std::path::Path;
 
-/// Integer widths, as in DuckDB (TINYINT .. HUGEINT, UTINYINT .. UBIGINT).
+/// Integer widths (TINYINT .. HUGEINT, UTINYINT .. UBIGINT).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum IntW {
     I8,
@@ -103,7 +103,7 @@ impl IntW {
         }
     }
 
-    /// Digits of the DECIMAL type holding every value (DuckDB).
+    /// Digits of the DECIMAL type holding every value.
     pub fn digits(self) -> u8 {
         use IntW::*;
         match self {
@@ -118,13 +118,13 @@ impl IntW {
 
     /// The common type of two integer types (CASE, COALESCE, UNION, ...):
     /// with mixed signedness, a signed type wider than the unsigned one, or
-    /// else the signed type twice as wide as the unsigned one (DuckDB).
+    /// else the signed type twice as wide as the unsigned one.
     pub fn unify(a: IntW, b: IntW) -> IntW {
         Self::common(a, b, false)
     }
 
     /// The type integer arithmetic is done in: like `unify`, but mixed
-    /// signedness gives BIGINT (HUGEINT for UBIGINT), as DuckDB's overloads.
+    /// signedness gives BIGINT (HUGEINT for UBIGINT).
     pub fn arith(a: IntW, b: IntW) -> IntW {
         Self::common(a, b, true)
     }
@@ -148,7 +148,7 @@ impl IntW {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Base {
     Int(IntW),
     Float,
@@ -163,26 +163,203 @@ pub enum Base {
     TimestampTz,
     /// Microseconds since midnight (0 ..= 24:00:00).
     Time,
-    /// (months, days, microseconds), as in DuckDB.
+    /// TIME WITH TIME ZONE: a time of day and its UTC offset.
+    TimeTz,
+    /// (months, days, microseconds).
     Interval,
     /// DECIMAL(width, scale): a 128-bit integer scaled by 10^scale.
     Decimal(u8, u8),
     /// Type of the bare `NULL` literal; unifies with every other type.
     Null,
+    /// `T[]`: a list of (nullable) elements; see `Nested`.
+    List(NestId),
+    /// `STRUCT(a T, ...)`: named (nullable) fields.
+    Struct(NestId),
+    /// `MAP(K, V)`: entries in insertion order, keys never NULL.
+    Map(NestId),
+    /// JSON: JSON text, held as a string (and used as VARCHAR
+    /// where one is expected).
+    Json,
+    /// BLOB: bytes, held as a string; shown with `\xHH` escapes.
+    Blob,
+    /// `ENUM('a', ...)`: one of the values, held as its position (and
+    /// ordered by it).
+    Enum(NestId),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A nested type's id: types are interned, so `Base` stays `Copy` and two
+/// nested types are equal iff their ids are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NestId(u32);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Nested {
+    List(Ty),
+    Struct(Vec<(String, Ty)>),
+    Map(Ty, Ty),
+    Enum(Vec<String>),
+}
+
+type Interner = (Vec<&'static Nested>, std::collections::HashMap<Nested, u32>);
+
+fn interner() -> &'static std::sync::Mutex<Interner> {
+    static I: std::sync::OnceLock<std::sync::Mutex<Interner>> = std::sync::OnceLock::new();
+    I.get_or_init(Default::default)
+}
+
+fn intern(n: Nested) -> NestId {
+    let mut g = interner().lock().unwrap();
+    if let Some(&i) = g.1.get(&n) {
+        return NestId(i);
+    }
+    let i = g.0.len() as u32;
+    g.0.push(Box::leak(Box::new(n.clone())));
+    g.1.insert(n, i);
+    NestId(i)
+}
+
+/// Element and field types are always nullable, without a
+/// collation.
+fn member(t: Ty) -> Ty {
+    Ty::new(t.storable_member(), true)
+}
+
+impl NestId {
+    pub fn get(self) -> &'static Nested {
+        interner().lock().unwrap().0[self.0 as usize]
+    }
+}
+
+impl Base {
+    /// A list type; `[]` and `[NULL]` keep a NULL element type (DuckDB's
+    /// `"NULL"[]`), which unifies with any other list.
+    pub fn list(elem: Ty) -> Base {
+        Base::List(intern(Nested::List(Ty::new(elem.base, true))))
+    }
+
+    pub fn struct_of(fields: Vec<(String, Ty)>) -> Base {
+        Base::Struct(intern(Nested::Struct(
+            fields.into_iter().map(|(n, t)| (n, member(t))).collect(),
+        )))
+    }
+
+    pub fn map_of(k: Ty, v: Ty) -> Base {
+        Base::Map(intern(Nested::Map(
+            Ty::non_null(k.storable_member()),
+            member(v),
+        )))
+    }
+
+    pub fn enum_of(values: Vec<String>) -> Base {
+        Base::Enum(intern(Nested::Enum(values)))
+    }
+
+    /// An ENUM's values.
+    pub fn enum_values(&self) -> Option<&'static [String]> {
+        match self {
+            Base::Enum(id) => match id.get() {
+                Nested::Enum(v) => Some(v),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The element type of a list.
+    pub fn elem(&self) -> Option<Ty> {
+        match self {
+            Base::List(id) => match id.get() {
+                Nested::List(t) => Some(*t),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn fields(&self) -> Option<&'static [(String, Ty)]> {
+        match self {
+            Base::Struct(id) => match id.get() {
+                Nested::Struct(f) => Some(f),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn map_kv(&self) -> Option<(Ty, Ty)> {
+        match self {
+            Base::Map(id) => match id.get() {
+                Nested::Map(k, v) => Some((*k, *v)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn is_nested(&self) -> bool {
+        matches!(self, Base::List(_) | Base::Struct(_) | Base::Map(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Ty {
     pub base: Base,
     pub nullable: bool,
-    /// The collation of a VARCHAR (`COLL_*` bits; 0 compares bytes). It
-    /// travels with the value, as in DuckDB; comparisons, sorting,
+    /// The collation of a VARCHAR (`COLL_*` bits, and above them an ICU
+    /// collation (see `icu_locale`); 0 compares bytes). It
+    /// travels with the value; comparisons, sorting,
     /// grouping and DISTINCT use the collated key (see `collate.rs`).
-    pub coll: u8,
+    pub coll: u16,
 }
 
-pub const COLL_NOCASE: u8 = 1;
-pub const COLL_NOACCENT: u8 = 2;
+pub const COLL_NOCASE: u16 = 1;
+pub const COLL_NOACCENT: u16 = 2;
+/// Unicode NFC normalization (before NOCASE / NOACCENT).
+pub const COLL_NFC: u16 = 4;
+/// The bits below a collation's ICU collation (see `icu_coll`).
+const ICU_SHIFT: u16 = 3;
+
+/// DuckDB's ICU collations by locale (its `pragma_collations()` but nocase,
+/// noaccent, nfc and icu_noaccent).
+pub const ICU_LOCALES: [&str; 140] = [
+    "aa", "af", "am", "ar", "ar_sa", "as", "az", "bal", "be", "bg", "blo", "bn", "bo", "br", "bs",
+    "ca", "ceb", "chr", "cs", "cu", "cy", "da", "de", "de_at", "dsb", "dz", "ee", "el", "en",
+    "en_us", "eo", "es", "et", "fa", "fa_af", "ff", "fi", "fil", "fo", "fr", "fr_ca", "fy", "ga",
+    "gl", "gu", "ha", "haw", "he", "he_il", "hi", "hr", "hsb", "hu", "hy", "id", "id_id", "ig",
+    "is", "it", "ja", "ka", "kk", "kl", "km", "kn", "ko", "kok", "ku", "ky", "lb", "lij", "lkt",
+    "ln", "lo", "lt", "lv", "mk", "ml", "mn", "mr", "ms", "mt", "my", "nb", "nb_no", "ne", "nl",
+    "nn", "no", "nso", "om", "or", "pa", "pa_in", "pl", "ps", "pt", "ro", "ru", "sa", "se", "sgs",
+    "si", "sk", "sl", "smn", "sq", "sr", "sr_ba", "sr_me", "sr_rs", "ssy", "st", "sv", "sw", "ta",
+    "te", "th", "tk", "tn", "to", "tr", "ug", "uk", "ur", "uz", "vi", "vo", "wae", "wo", "xh",
+    "yi", "yo", "zh", "zh_cn", "zh_hk", "zh_mo", "zh_sg", "zh_tw", "zu",
+];
+
+/// The collation bits of ICU collation `name` (any case): a locale, or
+/// `icu_noaccent` (accents ignored, case not).
+pub fn icu_coll(name: &str) -> Option<u16> {
+    let n = name.to_ascii_lowercase();
+    let i = if n == "icu_noaccent" {
+        Some(ICU_LOCALES.len())
+    } else {
+        ICU_LOCALES.iter().position(|l| *l == n)
+    };
+    i.map(|i| (i as u16 + 1) << ICU_SHIFT)
+}
+
+/// The ICU collation of collation bits, if any: a locale or `icu_noaccent`.
+pub fn icu_locale(coll: u16) -> Option<&'static str> {
+    (coll >> ICU_SHIFT).checked_sub(1).map(|i| {
+        ICU_LOCALES
+            .get(i as usize)
+            .copied()
+            .unwrap_or("icu_noaccent")
+    })
+}
+
+/// The name of an ICU collation's bits (to report a conflict).
+pub fn has_icu(coll: u16) -> bool {
+    coll >> ICU_SHIFT != 0
+}
 
 impl Base {
     pub const TINYINT: Base = Base::Int(IntW::I8);
@@ -209,7 +386,7 @@ impl Ty {
         Ty::new(base, false)
     }
 
-    pub fn with_coll(self, coll: u8) -> Self {
+    pub fn with_coll(self, coll: u16) -> Self {
         Ty { coll, ..self }
     }
 
@@ -221,10 +398,22 @@ impl Ty {
         matches!(self.base, Base::Date | Base::Timestamp)
     }
 
+    /// A member type's base: `NULL` elements are INTEGER (`[NULL]`
+    /// is `INTEGER[]` once stored).
+    fn storable_member(self) -> Base {
+        if self.base == Base::Null {
+            Base::INTEGER
+        } else {
+            self.base
+        }
+    }
+
     /// Types stored in a relation never have the `Null` base.
     pub fn storable(self) -> Ty {
         if self.base == Base::Null {
             Ty::new(Base::Text, true)
+        } else if self.base.elem().is_some_and(|e| e.base == Base::Null) {
+            Ty::new(Base::list(Ty::new(Base::INTEGER, true)), self.nullable)
         } else {
             self
         }
@@ -250,18 +439,82 @@ impl Ty {
 }
 
 impl Base {
+    /// VARCHAR, or JSON (text where a VARCHAR is expected).
+    /// Held as a string (`std::string`).
+    pub fn is_text(self) -> bool {
+        matches!(self, Base::Text | Base::Json | Base::Blob)
+    }
+
+    /// Per node of the type (pre-order: a list, then its element; a map,
+    /// its key and value; a struct, its fields), 'j' if it is JSON: how
+    /// the runtime's JSON functions tell JSON text from VARCHAR.
+    pub fn json_nodes(self) -> String {
+        fn walk(b: Base, out: &mut String) {
+            out.push(match b {
+                Base::Json => 'j',
+                Base::Blob => 'b',
+                _ => '.',
+            });
+            match b {
+                Base::List(_) => walk(b.elem().unwrap().base, out),
+                Base::Map(_) => {
+                    let (k, v) = b.map_kv().unwrap();
+                    walk(k.base, out);
+                    walk(v.base, out);
+                }
+                Base::Struct(_) => {
+                    for (_, t) in b.fields().unwrap().iter() {
+                        walk(t.base, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut s = String::new();
+        walk(self, &mut s);
+        s
+    }
+
     pub fn cpp(&self) -> String {
         match self {
             Base::Int(w) => w.cpp().into(),
             Base::Float => "double".into(),
-            Base::Text | Base::Null => "std::string".into(),
+            Base::Text | Base::Null | Base::Json => "std::string".into(),
             Base::Bool => "bool".into(),
             Base::Date => "sqlc::Date".into(),
             Base::Time => "sqlc::Time".into(),
+            Base::TimeTz => "sqlc::TimeTz".into(),
+            Base::Blob => "std::string".into(),
             Base::Timestamp => "sqlc::Timestamp".into(),
             Base::TimestampTz => "sqlc::TimestampTz".into(),
             Base::Interval => "sqlc::Interval".into(),
             Base::Decimal(_, s) => format!("sqlc::Dec<{s}>"),
+            Base::List(_) => format!("sqlc::List<{}>", self.elem().unwrap().cpp()),
+            Base::Struct(_) => {
+                let f = self.fields().unwrap();
+                let names: Vec<String> =
+                    f.iter().map(|(n, _)| crate::codegen::cpp_str(n)).collect();
+                let tys: Vec<String> = f.iter().map(|(_, t)| t.cpp()).collect();
+                format!(
+                    "sqlc::Struct<sqlc::Names<{}>{}{}>",
+                    names.join(", "),
+                    if tys.is_empty() { "" } else { ", " },
+                    tys.join(", ")
+                )
+            }
+            Base::Map(_) => {
+                let (k, v) = self.map_kv().unwrap();
+                format!("sqlc::Map<{}, {}>", k.cpp(), v.cpp())
+            }
+            Base::Enum(_) => {
+                let names: Vec<String> = self
+                    .enum_values()
+                    .unwrap()
+                    .iter()
+                    .map(|n| crate::codegen::cpp_str(n))
+                    .collect();
+                format!("sqlc::Enum<sqlc::Names<{}>>", names.join(", "))
+            }
         }
     }
 
@@ -270,19 +523,48 @@ impl Base {
             Base::Int(w) => w.sql_name().into(),
             Base::Float => "DOUBLE".into(),
             Base::Text => "VARCHAR".into(),
+            Base::Json => "JSON".into(),
             Base::Bool => "BOOLEAN".into(),
             Base::Date => "DATE".into(),
             Base::Time => "TIME".into(),
             Base::Timestamp => "TIMESTAMP".into(),
             Base::TimestampTz => "TIMESTAMP WITH TIME ZONE".into(),
+            Base::TimeTz => "TIME WITH TIME ZONE".into(),
+            Base::Blob => "BLOB".into(),
             Base::Interval => "INTERVAL".into(),
             Base::Decimal(w, s) => format!("DECIMAL({w},{s})"),
             Base::Null => "NULL".into(),
+            Base::List(_) => match self.elem().unwrap().base {
+                Base::Null => "\"NULL\"[]".into(),
+                b => format!("{}[]", b.sql_name()),
+            },
+            Base::Struct(_) => {
+                let f: Vec<String> = self
+                    .fields()
+                    .unwrap()
+                    .iter()
+                    .map(|(n, t)| format!("{} {}", sql_ident(n), t.base.sql_name()))
+                    .collect();
+                format!("STRUCT({})", f.join(", "))
+            }
+            Base::Map(_) => {
+                let (k, v) = self.map_kv().unwrap();
+                format!("MAP({}, {})", k.base.sql_name(), v.base.sql_name())
+            }
+            Base::Enum(_) => {
+                let v: Vec<String> = self
+                    .enum_values()
+                    .unwrap()
+                    .iter()
+                    .map(|n| format!("'{}'", n.replace('\'', "''")))
+                    .collect();
+                format!("ENUM({})", v.join(", "))
+            }
         }
     }
 
     /// The DECIMAL type that holds every value of a numeric type exactly
-    /// (BIGINT is DECIMAL(19,0), INTEGER DECIMAL(10,0), as in DuckDB).
+    /// (BIGINT is DECIMAL(19,0), INTEGER DECIMAL(10,0)).
     pub fn as_decimal(&self) -> Option<(u8, u8)> {
         match self {
             Base::Decimal(w, s) => Some((*w, *s)),
@@ -292,10 +574,23 @@ impl Base {
     }
 }
 
-/// DECIMAL(w, s) with the width capped at DuckDB's maximum of 38.
+/// DECIMAL(w, s) with the width capped at the maximum of 38.
 pub fn decimal(int_digits: u32, scale: u32) -> Base {
     let s = scale.min(38);
     Base::Decimal((int_digits + s).clamp(1, 38) as u8, s as u8)
+}
+
+/// A field name as shown in a STRUCT type: quoted if needed.
+fn sql_ident(n: &str) -> String {
+    let plain = !n.is_empty()
+        && n.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !n.starts_with(|c: char| c.is_ascii_digit());
+    if plain {
+        n.to_string()
+    } else {
+        format!("\"{}\"", n.replace('"', "\"\""))
+    }
 }
 
 /// Least common type of two types, used for CASE, COALESCE, UNION, join keys.
@@ -305,6 +600,25 @@ pub fn unify(a: Ty, b: Ty) -> Option<Ty> {
         (x, y) if x == y => x,
         (Base::Null, y) => y,
         (x, Base::Null) => x,
+        (Base::List(_), Base::List(_)) => Base::list(unify(a.base.elem()?, b.base.elem()?)?),
+        (Base::Struct(_), Base::Struct(_)) => {
+            let (fa, fb) = (a.base.fields()?, b.base.fields()?);
+            if fa.len() != fb.len() {
+                return None;
+            }
+            let mut f = vec![];
+            for ((na, ta), (nb, tb)) in fa.iter().zip(fb) {
+                if !na.eq_ignore_ascii_case(nb) {
+                    return None;
+                }
+                f.push((na.clone(), unify(*ta, *tb)?));
+            }
+            Base::struct_of(f)
+        }
+        (Base::Map(_), Base::Map(_)) => {
+            let ((ka, va), (kb, vb)) = (a.base.map_kv()?, b.base.map_kv()?);
+            Base::map_of(unify(ka, kb)?, unify(va, vb)?)
+        }
         (Base::Int(x), Base::Int(y)) => Base::Int(IntW::unify(x, y)),
         (Base::Int(_), Base::Float) | (Base::Float, Base::Int(_)) => Base::Float,
         (Base::Decimal(..), Base::Float) | (Base::Float, Base::Decimal(..)) => Base::Float,
@@ -315,8 +629,13 @@ pub fn unify(a: Ty, b: Ty) -> Option<Ty> {
             decimal((w1 - s1).max(w2 - s2) as u32, s)
         }
         (Base::Date, Base::Timestamp) | (Base::Timestamp, Base::Date) => Base::Timestamp,
+        (Base::Json, Base::Text) | (Base::Text, Base::Json) => Base::Text,
         (Base::Date | Base::Timestamp, Base::TimestampTz)
         | (Base::TimestampTz, Base::Date | Base::Timestamp) => Base::TimestampTz,
+        (Base::Time, Base::TimeTz) | (Base::TimeTz, Base::Time) => Base::TimeTz,
+        (Base::Blob, Base::Text) | (Base::Text, Base::Blob) => Base::Blob,
+        // Other ENUMs and VARCHAR: as text.
+        (Base::Enum(_) | Base::Text, Base::Enum(_) | Base::Text) => Base::Text,
         _ => return None,
     };
     // Collations: one wins over none; two different ones don't combine.
@@ -468,6 +787,8 @@ pub fn parse_header_cell(cell: &str) -> (String, Option<Base>) {
                 "time" => Some(Base::Time),
                 "timestamp" | "datetime" => Some(Base::Timestamp),
                 "timestamptz" => Some(Base::TimestampTz),
+                "timetz" => Some(Base::TimeTz),
+                "blob" => Some(Base::Blob),
                 "interval" => Some(Base::Interval),
                 _ => parse_decimal_type(&ann),
             };
@@ -512,13 +833,40 @@ pub fn is_bool_literal(s: &str) -> bool {
 /// `infer_csv_schema`, cached on disk in `cache_dir`. An entry is keyed by
 /// the file's path, size and modification time, and by the sqlc binary
 /// (so a new sqlc with other inference rules never reuses old entries).
-pub fn infer_csv_schema(path: &Path) -> Result<Schema, String> {
+pub fn infer_csv_schema(path: &Path, opts: &crate::source::CsvOpts) -> Result<Schema, String> {
     let err = |e: &dyn std::fmt::Display| format!("{}: {}", path.display(), e);
-    let mut rdr = csv::ReaderBuilder::new()
-        .has_headers(true)
-        .from_path(path)
-        .map_err(|e| err(&e))?;
-    let headers = rdr.headers().map_err(|e| err(&e))?.clone();
+    let mut b = csv::ReaderBuilder::new();
+    b.has_headers(opts.header)
+        .delimiter(opts.delim.unwrap_or(b','))
+        .quote(opts.quote)
+        .comment(opts.comment);
+    if opts.escape != opts.quote {
+        b.escape(Some(opts.escape)).double_quote(false);
+    }
+    let mut data = std::fs::read(path).map_err(|e| err(&e))?;
+    // Lines skipped before the header (comment lines do not count).
+    let mut cut = 0;
+    let mut left = opts.skip;
+    while left > 0 && cut < data.len() {
+        if opts.comment != Some(data[cut]) {
+            left -= 1;
+        }
+        match data[cut..].iter().position(|&c| c == b'\n') {
+            Some(i) => cut += i + 1,
+            None => cut = data.len(),
+        }
+    }
+    data.drain(..cut);
+    let mut rdr = b.from_reader(std::io::Cursor::new(data));
+    let headers = if opts.header {
+        rdr.headers().map_err(|e| err(&e))?.clone()
+    } else {
+        // Names column0, column1, ... (as many as the first record).
+        let mut first = csv::StringRecord::new();
+        let mut peek = b.from_reader(std::io::Cursor::new(rdr.get_ref().get_ref().clone()));
+        peek.read_record(&mut first).map_err(|e| err(&e))?;
+        (0..first.len()).map(|i| format!("column{i}")).collect()
+    };
     struct Acc {
         name: String,
         annotated: Option<Base>,
@@ -555,7 +903,7 @@ pub fn infer_csv_schema(path: &Path) -> Result<Schema, String> {
     while rdr.read_record(&mut rec).map_err(|e| err(&e))? {
         for (i, a) in acc.iter_mut().enumerate() {
             let v = rec.get(i).unwrap_or("");
-            if v.is_empty() {
+            if v.is_empty() || opts.nullstr.iter().any(|n| n == v) {
                 a.nullable = true;
                 continue;
             }
@@ -734,15 +1082,36 @@ mod tests {
         let p = dir.join("t.csv");
         let cache = dir.join("schemas");
         std::fs::write(&p, "a\n1\n").unwrap();
-        let s = crate::source::infer_schema(&p, crate::source::Format::Csv, &cache).unwrap();
+        let s = crate::source::infer_schema(
+            &p,
+            crate::source::Format::Csv,
+            &Default::default(),
+            "",
+            &cache,
+        )
+        .unwrap();
         assert_eq!(s.cols[0].ty.base, Base::BIGINT);
         // Served from the cache.
         assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
-        let s = crate::source::infer_schema(&p, crate::source::Format::Csv, &cache).unwrap();
+        let s = crate::source::infer_schema(
+            &p,
+            crate::source::Format::Csv,
+            &Default::default(),
+            "",
+            &cache,
+        )
+        .unwrap();
         assert_eq!(s.cols[0].ty.base, Base::BIGINT);
         // A changed file (other size) is inferred again.
         std::fs::write(&p, "a\nx1\n").unwrap();
-        let s = crate::source::infer_schema(&p, crate::source::Format::Csv, &cache).unwrap();
+        let s = crate::source::infer_schema(
+            &p,
+            crate::source::Format::Csv,
+            &Default::default(),
+            "",
+            &cache,
+        )
+        .unwrap();
         assert_eq!(s.cols[0].ty.base, Base::Text);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -757,7 +1126,7 @@ mod tests {
             "d,ts,mixed,bad,tz\n2024-01-01,2024-01-01 10:00:00,2024-01-01,2024-13-01,2024-01-01 10:00:00+01\n2024-02-29,2024-02-29T00:00,2024-01-01 10:00,x,2024-06-01 10:00:00Z\n",
         )
         .unwrap();
-        let s = infer_csv_schema(&p).unwrap();
+        let s = infer_csv_schema(&p, &Default::default()).unwrap();
         let tys: Vec<_> = s.cols.iter().map(|c| c.ty.base).collect();
         assert_eq!(
             tys,
@@ -778,7 +1147,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("t.csv");
         std::fs::write(&p, "a,b,c,d,e\n1,1.5,x,true,\n2,2,\"y,z\",false,\n").unwrap();
-        let s = infer_csv_schema(&p).unwrap();
+        let s = infer_csv_schema(&p, &Default::default()).unwrap();
         let tys: Vec<_> = s.cols.iter().map(|c| (c.ty.base, c.ty.nullable)).collect();
         assert_eq!(
             tys,

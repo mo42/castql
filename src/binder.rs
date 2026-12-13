@@ -4,7 +4,7 @@
 use crate::functions::{self as fns, type_err};
 use crate::ir::*;
 use crate::project::{lookup, table_ref, TableRef};
-use crate::source::{Format, SourceRef};
+use crate::source::{CsvOpts, Format, Location, ReadSpec, SourceRef};
 use crate::types::*;
 use sqlparser::ast::{
     self, BinaryOperator, CastKind, DuplicateTreatment, FunctionArg, FunctionArgExpr,
@@ -17,59 +17,93 @@ use std::path::{Path, PathBuf};
 
 type R<T> = Result<T, String>;
 
-/// What a model can reference besides its own CTEs.
+/// What a query can reference besides its own CTEs.
 pub struct Catalog<'a> {
     pub root: &'a Path,
-    /// Output schemas of already compiled models.
+    /// Output schemas of already compiled queries.
     pub models: &'a BTreeMap<String, Schema>,
     /// Seed name -> CSV path relative to the root.
     pub seeds: &'a BTreeMap<String, PathBuf>,
-    /// Directory (relative to the root) where model outputs are materialized.
+    /// Directory (relative to the root) where query outputs are materialized.
     pub out_dir: &'a str,
+    /// Databases the query attaches (`ATTACH … AS name`).
+    pub attach: &'a [crate::source::Attach],
+    /// Tables that scripts write (see dml.rs), by `project::table_key`.
+    pub tables: &'a BTreeMap<String, TableInfo>,
+}
+
+/// A table a script writes: its file, format and columns.
+#[derive(Clone, Debug)]
+pub struct TableInfo {
+    /// The name in messages: as written in the SQL.
+    pub name: String,
+    pub path: String,
+    pub format: Format,
+    /// Columns; a NOT NULL constraint makes a column non-nullable.
+    pub schema: Schema,
+    /// Constant DEFAULT expressions per column (only while the script that
+    /// creates the table runs: files keep no defaults).
+    pub defaults: Vec<Option<ast::Expr>>,
+    /// In the writing query's own script: the script's table slot (the file
+    /// is chosen when the program runs).
+    pub slot: Option<usize>,
 }
 
 pub fn bind(query: &Query, cat: &Catalog) -> R<Program> {
-    let mut b = Binder {
-        cat,
-        cols: vec![],
-        sources: vec![],
-        ctes: vec![],
-        cte_scope: vec![],
-        schema_cache: HashMap::new(),
-        untyped: HashSet::new(),
-        outer: vec![],
-        free: vec![],
-        pending: vec![],
-        subq_cols: HashSet::new(),
-        pre_agg: vec![],
-        pre_agg_cols: HashSet::new(),
-        windows: vec![],
-        win_ok: false,
-        named_windows: vec![],
-        grouping: None,
-        domain_insts: vec![],
-    };
+    let mut b = Binder::new(cat);
     let mut rel = b.query(query)?;
-    // Like DuckDB's CREATE TABLE / VIEW: duplicate names get a suffix.
-    let mut names: Vec<String> = vec![];
-    for n in rel.names {
-        let taken = |c: &str| names.iter().any(|m| m.eq_ignore_ascii_case(c));
-        let mut name = n.clone();
-        let mut k = 1;
-        while taken(&name) {
-            name = format!("{n}_{k}");
-            k += 1;
-        }
-        names.push(name);
-    }
-    rel.names = names;
+    rel.names = dedup_names(rel.names);
     Ok(Program {
         cols: b.cols,
         sources: b.sources,
         ctes: b.ctes.into_iter().map(|c| c.0).collect(),
         root: rel.plan,
         names: rel.names,
+        write: None,
     })
+}
+
+/// As in CREATE TABLE / VIEW: duplicate names get a suffix.
+fn dedup_names(names: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for n in names {
+        let taken = |c: &str| out.iter().any(|m| m.eq_ignore_ascii_case(c));
+        let mut name = n.clone();
+        let mut k = 1;
+        while taken(&name) {
+            name = format!("{n}_{k}");
+            k += 1;
+        }
+        out.push(name);
+    }
+    out
+}
+
+impl<'a> Binder<'a> {
+    fn new(cat: &'a Catalog<'a>) -> Self {
+        Binder {
+            cat,
+            cols: vec![],
+            sources: vec![],
+            ctes: vec![],
+            cte_scope: vec![],
+            schema_cache: HashMap::new(),
+            fetched: HashMap::new(),
+            lambda_params: vec![],
+            untyped: HashSet::new(),
+            outer: vec![],
+            free: vec![],
+            pending: vec![],
+            subq_cols: HashSet::new(),
+            pre_agg: vec![],
+            pre_agg_cols: HashSet::new(),
+            windows: vec![],
+            win_ok: false,
+            named_windows: vec![],
+            grouping: None,
+            domain_insts: vec![],
+        }
+    }
 }
 
 /// A bound relation: a plan plus the names of its output columns.
@@ -102,7 +136,7 @@ enum AggMode {
 struct Cx<'s> {
     scope: &'s Scope,
     agg: AggMode,
-    /// SELECT-list aliases usable as a fallback (DuckDB allows them in
+    /// SELECT-list aliases usable as a fallback (allowed in
     /// WHERE, GROUP BY and HAVING).
     aliases: &'s [(String, &'s ast::Expr)],
 }
@@ -119,7 +153,11 @@ struct Binder<'a> {
     sources: Vec<Source>,
     ctes: Vec<(Plan, Vec<String>)>,
     cte_scope: Vec<Vec<(String, usize)>>,
-    schema_cache: HashMap<(PathBuf, Format), Schema>,
+    schema_cache: HashMap<(PathBuf, Format, CsvOpts, String), Schema>,
+    /// Remote files downloaded for schema inference.
+    fetched: HashMap<String, PathBuf>,
+    /// Parameters of the lambdas being bound (innermost last).
+    lambda_params: Vec<(String, ColId)>,
     /// Columns holding an untyped NULL (`SELECT NULL AS v`). They are stored
     /// as nullable VARCHAR, but UNION gives them the other side's type.
     untyped: HashSet<ColId>,
@@ -196,6 +234,109 @@ impl Pending {
     }
 }
 
+/// Whether text reads as a BLOB: ASCII, with `\xHH` escapes.
+fn blob_syntax(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            0x80.. => return false,
+            b'\\' => {
+                if b.get(i + 1) != Some(&b'x')
+                    || !b.get(i + 2).is_some_and(|c| c.is_ascii_hexdigit())
+                    || !b.get(i + 3).is_some_and(|c| c.is_ascii_hexdigit())
+                {
+                    return false;
+                }
+                i += 4;
+            }
+            _ => i += 1,
+        }
+    }
+    true
+}
+
+/// Whether text reads as TIME WITH TIME ZONE: `[date ]time[ ]offset`, with
+/// the offset `Z` or `±HH[[:]MM[[:]SS]]` (at most 15:59:59), or none.
+fn timetz_syntax(s: &str) -> bool {
+    let mut s = s.trim();
+    let b = s.as_bytes();
+    if b.len() > 10 && b[4] == b'-' && b[7] == b'-' && (b[10] == b' ' || b[10] == b'T') {
+        s = s[11..].trim();
+    }
+    let i = s
+        .find(|c: char| !(c.is_ascii_digit() || c == ':' || c == '.'))
+        .unwrap_or(s.len());
+    let t = Expr::lit(Lit::Text(s[..i].to_string()), Ty::non_null(Base::Text));
+    if !matches!(fns::cast(t, Base::Time).kind, ExprKind::Lit(_)) {
+        return false;
+    }
+    let z = s[i..].trim();
+    if z.is_empty() || z.eq_ignore_ascii_case("z") {
+        return true;
+    }
+    let Some(rest) = z.strip_prefix(['+', '-']) else {
+        return false;
+    };
+    let mut parts = vec![];
+    let mut r = rest;
+    while !r.is_empty() && parts.len() < 3 {
+        if !parts.is_empty() {
+            r = r.strip_prefix(':').unwrap_or(r);
+        }
+        let d = r.get(..2).filter(|d| d.bytes().all(|c| c.is_ascii_digit()));
+        let Some(d) = d else { return false };
+        parts.push(d.parse::<u32>().unwrap());
+        r = &r[2..];
+    }
+    r.is_empty()
+        && !parts.is_empty()
+        && parts[0] <= 15
+        && parts.get(1).is_none_or(|m| *m <= 59)
+        && parts.get(2).is_none_or(|s| *s <= 59)
+}
+
+/// A non-NULL value of a type (a placeholder), if it has a simple one.
+fn zero_lit(b: Base) -> Option<Expr> {
+    let l = match b {
+        Base::Int(_) => Lit::Int(0),
+        Base::Decimal(..) => Lit::Decimal(0),
+        Base::Float => Lit::Float(0.0),
+        Base::Text | Base::Json | Base::Blob => Lit::Text(String::new()),
+        Base::Bool => Lit::Bool(false),
+        Base::Date => Lit::Date(0),
+        Base::Timestamp | Base::TimestampTz => Lit::Timestamp(0),
+        Base::Time => Lit::Time(0),
+        Base::Interval => Lit::Interval(0, 0, 0),
+        _ => return None,
+    };
+    Some(Expr::lit(l, Ty::non_null(b)))
+}
+
+/// `plan` with a row number (any order) in column `id`.
+fn number_rows(plan: Plan, id: ColId) -> Plan {
+    Plan::Window {
+        input: Box::new(plan),
+        partition: vec![],
+        order: vec![],
+        funcs: vec![(
+            id,
+            WinFunc {
+                kind: WinKind::RowNumber,
+                args: vec![],
+                param: 0,
+                params: vec![],
+                frame: DEFAULT_FRAME,
+                ty: Ty::non_null(Base::BIGINT),
+                filter: None,
+                distinct: false,
+                ignore_nulls: false,
+                arg_order: vec![],
+            },
+        )],
+    }
+}
+
 fn bool_lit(b: bool) -> Expr {
     Expr::lit(Lit::Bool(b), Ty::non_null(Base::Bool))
 }
@@ -239,6 +380,406 @@ fn split_and<'e>(e: &'e ast::Expr, out: &mut Vec<&'e ast::Expr>) {
         ast::Expr::Nested(x) => split_and(x, out),
         _ => out.push(e),
     }
+}
+
+/// A constant option value of a table function.
+#[derive(Debug)]
+enum OptVal {
+    Str(String),
+    Bool(bool),
+    Int(i64),
+    List(Vec<OptVal>),
+    Dict(Vec<(String, OptVal)>),
+}
+
+fn opt_val(e: &ast::Expr) -> R<OptVal> {
+    Ok(match e {
+        ast::Expr::Value(v) => match &v.value {
+            Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => OptVal::Str(s.clone()),
+            Value::Boolean(b) => OptVal::Bool(*b),
+            Value::Number(n, _) => OptVal::Int(
+                n.parse()
+                    .map_err(|_| format!("expected an integer, got {n}"))?,
+            ),
+            other => return Err(format!("unsupported option value {other}")),
+        },
+        ast::Expr::Array(a) => OptVal::List(a.elem.iter().map(opt_val).collect::<R<_>>()?),
+        ast::Expr::Dictionary(fields) => OptVal::Dict(
+            fields
+                .iter()
+                .map(|f| Ok((f.key.value.clone(), opt_val(&f.value)?)))
+                .collect::<R<_>>()?,
+        ),
+        ast::Expr::Nested(x) => opt_val(x)?,
+        other => return Err(format!("option values must be constants, got {other}")),
+    })
+}
+
+/// The arguments of `read_csv(...)` / `read_parquet(...)`: a path, glob or
+/// list of them, and named options.
+fn read_args(fname: &str, format: Format, args: &[FunctionArg]) -> R<ReadSpec> {
+    let mut spec = ReadSpec {
+        format: Some(format),
+        ..Default::default()
+    };
+    let strs = |v: OptVal, what: &str| -> R<Vec<String>> {
+        match v {
+            OptVal::Str(s) => Ok(vec![s]),
+            OptVal::List(l) => l
+                .into_iter()
+                .map(|x| match x {
+                    OptVal::Str(s) => Ok(s),
+                    _ => Err(format!("{what} must be strings")),
+                })
+                .collect(),
+            _ => Err(format!("{what} must be a string or a list of strings")),
+        }
+    };
+    let byte = |v: OptVal, what: &str| -> R<Option<u8>> {
+        match v {
+            OptVal::Str(s) if s.is_empty() => Ok(None),
+            OptVal::Str(s) if s == "\\t" => Ok(Some(b'\t')),
+            OptVal::Str(s) if s.len() == 1 => Ok(Some(s.as_bytes()[0])),
+            _ => Err(format!("{what} must be one character")),
+        }
+    };
+    let boolean = |v: OptVal, what: &str| -> R<bool> {
+        match v {
+            OptVal::Bool(b) => Ok(b),
+            OptVal::Int(i) => Ok(i != 0),
+            _ => Err(format!("{what} must be true or false")),
+        }
+    };
+    let ty = |v: OptVal| -> R<Base> {
+        match v {
+            OptVal::Str(s) => fns::type_base(&s),
+            _ => Err("types must be type names".into()),
+        }
+    };
+    let mut first = true;
+    for a in args {
+        let (name, e) = match a {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) if first => {
+                first = false;
+                spec.patterns = strs(opt_val(e)?, "the file")?;
+                continue;
+            }
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+                if format == Format::Sqlite && spec.table.is_empty() =>
+            {
+                spec.table = match opt_val(e)? {
+                    OptVal::Str(s) => s,
+                    _ => return Err("the table must be a string".into()),
+                };
+                continue;
+            }
+            FunctionArg::Named {
+                name,
+                arg: FunctionArgExpr::Expr(e),
+                ..
+            } => (name.value.to_ascii_lowercase(), e),
+            FunctionArg::ExprNamed {
+                name: ast::Expr::Identifier(name),
+                arg: FunctionArgExpr::Expr(e),
+                ..
+            } => (name.value.to_ascii_lowercase(), e),
+            _ => return Err(format!("{fname} takes a file and named options")),
+        };
+        let v = opt_val(e)?;
+        let csv_only = |n: &str| -> R<()> {
+            if format == Format::Csv {
+                Ok(())
+            } else {
+                Err(format!("option `{n}` is for read_csv"))
+            }
+        };
+        match name.as_str() {
+            "filename" => {
+                spec.filename = match v {
+                    OptVal::Str(s) => Some(s),
+                    v => boolean(v, "filename")?.then(|| "filename".to_string()),
+                }
+            }
+            "union_by_name" => spec.union_by_name = boolean(v, &name)?,
+            "sheet" | "range" if format == Format::Xlsx => {
+                let OptVal::Str(s) = v else {
+                    return Err(format!("{name} must be a string"));
+                };
+                if name == "sheet" {
+                    spec.xlsx.sheet = Some(s);
+                } else {
+                    spec.xlsx.range = Some(s);
+                }
+            }
+            "header" if format == Format::Xlsx => spec.xlsx.header = Some(boolean(v, &name)?),
+            "stop_at_empty" if format == Format::Xlsx => {
+                spec.xlsx.stop_at_empty = Some(boolean(v, &name)?)
+            }
+            "all_varchar" if format == Format::Xlsx => spec.all_varchar = boolean(v, &name)?,
+            "hive_partitioning" => spec.hive = Some(boolean(v, &name)?),
+            "hive_types_autocast" => spec.hive_no_autocast = !boolean(v, &name)?,
+            "hive_types" => {
+                let OptVal::Dict(d) = v else {
+                    return Err("hive_types must be a struct {'key': 'TYPE', ...}".into());
+                };
+                spec.hive_types = d
+                    .into_iter()
+                    .map(|(k, t)| Ok((k, ty(t)?)))
+                    .collect::<R<_>>()?;
+            }
+            "auto_detect" | "binary_as_string" | "normalize_names" | "ignore_errors"
+            | "parallel" => {
+                let on = boolean(v, &name)?;
+                let default_on = matches!(
+                    name.as_str(),
+                    "auto_detect" | "binary_as_string" | "parallel"
+                );
+                if on != default_on {
+                    return Err(format!("option `{name}={on}` is not supported yet"));
+                }
+            }
+            "sample_size" | "new_line" | "max_line_size" | "buffer_size" => {}
+            "compression" => match v {
+                OptVal::Str(s) => {
+                    let s = s.to_ascii_lowercase();
+                    spec.compression = match s.as_str() {
+                        "auto" | "none" | "gzip" | "zstd" => s,
+                        "uncompressed" => "none".into(),
+                        _ => {
+                            return Err(format!(
+                                "unsupported compression '{s}' (auto, none, gzip, zstd)"
+                            ))
+                        }
+                    };
+                }
+                _ => return Err("compression must be a string".into()),
+            },
+            "delim" | "sep" | "delimiter" => {
+                csv_only(&name)?;
+                spec.csv.delim = byte(v, &name)?;
+            }
+            "quote" => {
+                csv_only(&name)?;
+                spec.csv.quote = byte(v, &name)?.unwrap_or(0);
+            }
+            "escape" => {
+                csv_only(&name)?;
+                spec.csv.escape = byte(v, &name)?.unwrap_or(0);
+            }
+            "comment" => {
+                csv_only(&name)?;
+                spec.csv.comment = byte(v, &name)?;
+            }
+            "header" => {
+                csv_only(&name)?;
+                spec.csv.header = boolean(v, &name)?;
+            }
+            "skip" => {
+                csv_only(&name)?;
+                spec.csv.skip = match v {
+                    OptVal::Int(i) if i >= 0 => i as usize,
+                    _ => return Err("skip must be a non-negative integer".into()),
+                };
+            }
+            "nullstr" | "null" => {
+                csv_only(&name)?;
+                spec.csv.nullstr = strs(v, &name)?;
+            }
+            "names" | "column_names" => {
+                csv_only(&name)?;
+                spec.names = strs(v, &name)?;
+            }
+            "all_varchar" => {
+                csv_only(&name)?;
+                spec.all_varchar = boolean(v, &name)?;
+            }
+            "types" | "dtypes" | "column_types" => {
+                csv_only(&name)?;
+                spec.types = match v {
+                    OptVal::Dict(d) => d
+                        .into_iter()
+                        .map(|(k, t)| Ok((Some(k), ty(t)?)))
+                        .collect::<R<_>>()?,
+                    OptVal::List(l) => l
+                        .into_iter()
+                        .map(|t| Ok((None, ty(t)?)))
+                        .collect::<R<_>>()?,
+                    _ => return Err(format!("{name} must be a struct or a list of types")),
+                };
+            }
+            "format" if format == Format::Json => {
+                spec.json.array = match v {
+                    OptVal::Str(s) => match s.to_ascii_lowercase().as_str() {
+                        "auto" => None,
+                        "array" => Some(true),
+                        "newline_delimited" | "nd" | "unstructured" => Some(false),
+                        _ => return Err(format!("unknown JSON format '{s}' (auto, array, newline_delimited, unstructured)")),
+                    },
+                    _ => return Err("format must be a string".into()),
+                };
+            }
+            "records" if format == Format::Json => {
+                spec.json.records = match v {
+                    OptVal::Str(s) if s.eq_ignore_ascii_case("auto") => None,
+                    OptVal::Str(s) if s.eq_ignore_ascii_case("true") => Some(true),
+                    OptVal::Str(s) if s.eq_ignore_ascii_case("false") => Some(false),
+                    v => Some(boolean(v, &name)?),
+                };
+            }
+            "dateformat" | "date_format" | "timestampformat" | "timestamp_format"
+                if format == Format::Json =>
+            {
+                let OptVal::Str(s) = v else {
+                    return Err(format!("{name} must be a string"));
+                };
+                if name.starts_with("date") {
+                    spec.json.dateformat = Some(s);
+                } else {
+                    spec.json.timestampformat = Some(s);
+                }
+            }
+            "maximum_depth"
+            | "field_appearance_threshold"
+            | "maximum_object_size"
+            | "map_inference_threshold"
+            | "maximum_sample_files"
+                if format == Format::Json => {}
+            "columns" => {
+                if format != Format::Json {
+                    csv_only(&name)?;
+                }
+                let OptVal::Dict(d) = v else {
+                    return Err("columns must be a struct {'name': 'TYPE', ...}".into());
+                };
+                spec.columns = Some(
+                    d.into_iter()
+                        .map(|(k, t)| Ok((k, ty(t)?)))
+                        .collect::<R<_>>()?,
+                );
+            }
+            _ => return Err(format!("unsupported option `{name}` of {fname}")),
+        }
+    }
+    if spec.patterns.is_empty() {
+        return Err(format!("{fname} needs a file path"));
+    }
+    if fname.starts_with("read_ndjson") && spec.json.array.is_none() {
+        spec.json.array = Some(false);
+    }
+    if format == Format::Sqlite && spec.table.is_empty() {
+        return Err(format!("{fname} needs a database file and a table name"));
+    }
+    Ok(spec)
+}
+
+fn lambda_kind(name: &str) -> Option<LambdaKind> {
+    Some(match name {
+        "list_transform" | "array_transform" | "apply" | "list_apply" | "array_apply" => {
+            LambdaKind::Transform
+        }
+        "list_filter" | "array_filter" | "filter" => LambdaKind::Filter,
+        "list_reduce" | "array_reduce" | "reduce" => LambdaKind::Reduce,
+        _ => return None,
+    })
+}
+
+/// `FROM unnest(l1, ...) [AS t(c1, ...)]` as `LATERAL (SELECT unnest(l1)
+/// AS c1, ...) AS t` (lateral if it follows other FROM items).
+fn rewrite_unnest(f: &TableFactor, lateral: bool) -> R<Option<TableFactor>> {
+    let (exprs, alias): (Vec<&ast::Expr>, &Option<ast::TableAlias>) = match f {
+        TableFactor::UNNEST {
+            alias,
+            array_exprs,
+            with_offset,
+            with_ordinality,
+            ..
+        } => {
+            if *with_offset || *with_ordinality {
+                return Err(format!("unsupported: {f}"));
+            }
+            (array_exprs.iter().collect(), alias)
+        }
+        TableFactor::Table {
+            name,
+            args: Some(args),
+            alias,
+            ..
+        } if name.to_string().eq_ignore_ascii_case("unnest") => {
+            let mut v = vec![];
+            for a in &args.args {
+                match a {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => v.push(e),
+                    _ => return Err(format!("unsupported unnest() argument: {a}")),
+                }
+            }
+            (v, alias)
+        }
+        _ => return Ok(None),
+    };
+    let names: Vec<String> = match alias {
+        Some(a) if !a.columns.is_empty() => {
+            a.columns.iter().map(|c| c.name.value.clone()).collect()
+        }
+        Some(a) if exprs.len() == 1 => vec![a.name.value.clone()],
+        _ => (0..exprs.len())
+            .map(|i| {
+                if i == 0 {
+                    "unnest".into()
+                } else {
+                    format!("unnest_{i}")
+                }
+            })
+            .collect(),
+    };
+    let quote = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
+    let sel: Vec<String> = exprs
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let n = names
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| format!("unnest_{i}"));
+            format!("unnest({e}) AS {}", quote(&n))
+        })
+        .collect();
+    let t = alias
+        .as_ref()
+        .map(|a| a.name.value.as_str())
+        .unwrap_or("unnest");
+    let sql = format!(
+        "SELECT * FROM {}(SELECT {}) AS {}",
+        if lateral { "LATERAL " } else { "" },
+        sel.join(", "),
+        quote(t)
+    );
+    let stmts = sqlparser::parser::Parser::parse_sql(&crate::dialect::SqlcDialect, &sql)
+        .map_err(|e| format!("internal: {e}: {sql}"))?;
+    let Some(ast::Statement::Query(q)) = stmts.into_iter().next() else {
+        return Err(format!("internal: {sql}"));
+    };
+    let ast::SetExpr::Select(s) = *q.body else {
+        return Err(format!("internal: {sql}"));
+    };
+    Ok(Some(s.from[0].relation.clone()))
+}
+
+fn rewrite_unnest_twj(twj: &TableWithJoins, lateral: bool) -> R<Option<TableWithJoins>> {
+    let rel = rewrite_unnest(&twj.relation, lateral)?;
+    let mut joins = vec![];
+    let mut changed = rel.is_some();
+    for j in &twj.joins {
+        let mut j2 = j.clone();
+        if let Some(r) = rewrite_unnest(&j.relation, true)? {
+            j2.relation = r;
+            changed = true;
+        }
+        joins.push(j2);
+    }
+    Ok(changed.then(|| TableWithJoins {
+        relation: rel.unwrap_or_else(|| twj.relation.clone()),
+        joins,
+    }))
 }
 
 /// The `Value` of a literal expression.
@@ -354,7 +895,7 @@ fn func_args(f: &ast::Function) -> R<(Vec<&ast::Expr>, bool, bool)> {
     }
 }
 
-/// `IGNORE NULLS` after the last argument (DuckDB rejects it after the
+/// `IGNORE NULLS` after the last argument (rejected after the
 /// parentheses).
 fn ignore_nulls(f: &ast::Function) -> R<bool> {
     if let Some(n) = &f.null_treatment {
@@ -443,6 +984,28 @@ fn contains_agg(e: &ast::Expr) -> bool {
             substring_for,
             ..
         } => contains_agg(expr) || opt(substring_from) || opt(substring_for),
+        Array(a) => any(&a.elem),
+        Dictionary(fs) => fs.iter().any(|f| contains_agg(&f.value)),
+        Map(m) => m
+            .entries
+            .iter()
+            .any(|e| contains_agg(&e.key) || contains_agg(&e.value)),
+        CompoundFieldAccess { root, access_chain } => {
+            contains_agg(root)
+                || access_chain.iter().any(|a| match a {
+                    ast::AccessExpr::Dot(e) => contains_agg(e),
+                    ast::AccessExpr::Subscript(ast::Subscript::Index { index }) => {
+                        contains_agg(index)
+                    }
+                    ast::AccessExpr::Subscript(ast::Subscript::Slice {
+                        lower_bound,
+                        upper_bound,
+                        stride,
+                    }) => [lower_bound, upper_bound, stride]
+                        .iter()
+                        .any(|b| b.as_ref().map_or(false, contains_agg)),
+                })
+        }
         _ => false,
     }
 }
@@ -510,6 +1073,253 @@ impl<'a> Binder<'a> {
         } else {
             self.cols[c].ty
         }
+    }
+
+    /// `unnest(s)` of a STRUCT in the SELECT list: a column per field.
+    /// `unnest(l, recursive := true)` (or `max_depth := n`): nested lists
+    /// flattened, then a STRUCT element expanded. Returns false for other
+    /// items.
+    fn unnest_items(
+        &mut self,
+        e: &ast::Expr,
+        alias: Option<&str>,
+        scope: &Scope,
+        items: &mut Vec<(String, Item)>,
+    ) -> R<bool> {
+        let ast::Expr::Function(f) = e else {
+            return Ok(false);
+        };
+        if func_name(f) != "unnest" || f.over.is_some() {
+            return Ok(false);
+        }
+        let FunctionArguments::List(l) = &f.args else {
+            return Ok(false);
+        };
+        let mut arg = None;
+        let mut recursive = false;
+        let mut depth: Option<i64> = None;
+        for a in &l.args {
+            let (name, v) = match a {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) if arg.is_none() => {
+                    arg = Some(x);
+                    continue;
+                }
+                FunctionArg::Named {
+                    name,
+                    arg: FunctionArgExpr::Expr(v),
+                    ..
+                } => (name.value.to_ascii_lowercase(), v),
+                FunctionArg::ExprNamed {
+                    name: ast::Expr::Identifier(name),
+                    arg: FunctionArgExpr::Expr(v),
+                    ..
+                } => (name.value.to_ascii_lowercase(), v),
+                _ => return Err(format!("unsupported unnest() argument `{a}`")),
+            };
+            match (name.as_str(), opt_val(v)?) {
+                ("recursive", OptVal::Bool(b)) => recursive = b,
+                ("max_depth", OptVal::Int(n)) if n >= 1 => depth = Some(n),
+                _ => return Err(format!("unsupported unnest() option `{name} := {v}`")),
+            }
+        }
+        let Some(arg) = arg else {
+            return Ok(false);
+        };
+        if contains_agg(arg) && !recursive && depth.is_none() {
+            return Ok(false);
+        }
+        // The argument's type (a trial binding, without its side effects).
+        let mark = self.pending.len();
+        let cx = Cx {
+            scope,
+            agg: AggMode::Forbidden("unnest"),
+            aliases: &[],
+        };
+        let bound = self.expr(arg, cx);
+        self.pending.truncate(mark);
+        let mut ty = match bound {
+            Ok(x) => x.ty.base,
+            Err(_) if !recursive && depth.is_none() => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let str_lit =
+            |s: &str| ast::Expr::Value(ast::Value::SingleQuotedString(s.to_string()).into());
+        let mut inner = arg.clone();
+        if ty.elem().is_some() {
+            // Lists of lists: flattened `max_depth - 1` times, or all.
+            let mut left = depth
+                .map(|d| d - 1)
+                .unwrap_or(if recursive { i64::MAX } else { 0 });
+            while left > 0 && ty.elem().is_some_and(|t| t.base.elem().is_some()) {
+                inner = crate::dialect::call("flatten", vec![inner]);
+                ty = ty.elem().unwrap().base;
+                left -= 1;
+            }
+            inner = crate::dialect::call("unnest", vec![inner]);
+            ty = ty.elem().unwrap().base;
+            if !recursive {
+                items.push((
+                    alias.map_or_else(|| expr_name(e), str::to_string),
+                    Item::Expr(std::borrow::Cow::Owned(inner)),
+                ));
+                return Ok(true);
+            }
+        }
+        let Some(fields) = ty.fields() else {
+            if recursive || depth.is_some() {
+                items.push((
+                    alias.map_or_else(|| expr_name(e), str::to_string),
+                    Item::Expr(std::borrow::Cow::Owned(inner)),
+                ));
+                return Ok(true);
+            }
+            return Ok(false);
+        };
+        for (n, _) in fields {
+            let x = crate::dialect::call("struct_extract", vec![inner.clone(), str_lit(n)]);
+            items.push((n.clone(), Item::Expr(std::borrow::Cow::Owned(x))));
+        }
+        Ok(true)
+    }
+
+    /// `list_transform(l, lambda x: ...)`, `list_filter`, `list_reduce`.
+    fn lambda_call(&mut self, f: &ast::Function, name: &str, kind: LambdaKind, cx: Cx) -> R<Expr> {
+        let (raw, _, _) = func_args(f)?;
+        let max = if kind == LambdaKind::Reduce { 3 } else { 2 };
+        if raw.len() < 2 || raw.len() > max {
+            return Err(format!("{name}() takes a list and a lambda: {f}"));
+        }
+        let mut l = self.expr(raw[0], cx)?;
+        if l.ty.base == Base::Null {
+            l = fns::cast(l, Base::list(Ty::new(Base::INTEGER, true)));
+        }
+        let Some(et) = l.ty.base.elem() else {
+            return Err(type_err(&format!("{name}() needs a LIST"), &[&l]));
+        };
+        let arrow = match raw[1] {
+            ast::Expr::Lambda(lf) => lf.syntax == ast::LambdaSyntax::Arrow,
+            ast::Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Arrow,
+                ..
+            } => {
+                matches!(**left, ast::Expr::Identifier(_))
+            }
+            _ => false,
+        };
+        if arrow {
+            return Err("Binder Error: Deprecated lambda arrow (->) detected. Please transition to the new lambda syntax, i.e.., lambda x, i: x + i".into());
+        }
+        let ast::Expr::Lambda(lf) = raw[1] else {
+            return Err(format!(
+                "{name}() needs a lambda (lambda x: ...) as its second argument: {f}"
+            ));
+        };
+        let names: Vec<String> = match &lf.params {
+            ast::OneOrManyWithParens::One(p) => vec![p.name.value.clone()],
+            ast::OneOrManyWithParens::Many(ps) => ps.iter().map(|p| p.name.value.clone()).collect(),
+        };
+        let init = raw.get(2).map(|e| self.expr(e, cx)).transpose()?;
+        let (want, acc_ty) = match kind {
+            LambdaKind::Reduce => {
+                let t = match &init {
+                    Some(i) => unify(et, i.ty)
+                        .ok_or_else(|| type_err("list_reduce initial value", &[i]))?,
+                    None => et,
+                };
+                (2, Some(Ty::new(t.base, true)))
+            }
+            _ => (1, None),
+        };
+        if names.len() < want || names.len() > want + 1 {
+            return Err(format!(
+                "{name}(): the lambda takes {want} or {} parameters: {f}",
+                want + 1
+            ));
+        }
+        let mut ps = [NO_COL; 3];
+        let mut tys = vec![];
+        if let Some(t) = acc_ty {
+            tys.push(t);
+        }
+        tys.push(et);
+        tys.push(Ty::non_null(Base::BIGINT));
+        let mark = self.lambda_params.len();
+        for (k, n) in names.iter().enumerate() {
+            let c = self.new_col(n, tys[k]);
+            ps[k] = c;
+            self.lambda_params.push((n.clone(), c));
+        }
+        let body = self.expr(&lf.body, cx);
+        self.lambda_params.truncate(mark);
+        let body = body?;
+        let nullable = l.ty.nullable;
+        let (body, ty) = match kind {
+            LambdaKind::Transform => {
+                let t = body.ty.storable();
+                (body, Ty::new(Base::list(t), nullable))
+            }
+            LambdaKind::Filter => {
+                let mut b = body;
+                if b.ty.base == Base::Null {
+                    b = fns::cast(b, Base::Bool);
+                }
+                require_bool(&b, "a list_filter lambda")?;
+                (b, Ty::new(l.ty.base, nullable))
+            }
+            LambdaKind::Reduce => {
+                let t = acc_ty.unwrap();
+                let b = if body.ty.base == t.base {
+                    body
+                } else {
+                    fns::check_cast(body.ty.base, t.base)?;
+                    fns::cast(body, t.base)
+                };
+                (b, Ty::new(t.base, true))
+            }
+        };
+        let mut args = vec![l, body];
+        if let Some(i) = init {
+            args.push(fns::cast(i, acc_ty.unwrap().base));
+        }
+        Ok(Expr {
+            kind: ExprKind::Call(Func::Lambda(kind, ps), args),
+            ty,
+        })
+    }
+
+    /// Replaces unnest() placeholders in `e` by new columns, collecting
+    /// (column, list).
+    fn take_unnests(&mut self, e: &mut Expr, out: &mut Vec<(ColId, Expr)>) -> R<()> {
+        match &mut e.kind {
+            ExprKind::Call(Func::Rt("__unnest"), args) => {
+                let mut l = args.pop().unwrap();
+                let mut inner = vec![];
+                self.take_unnests(&mut l, &mut inner)?;
+                if !inner.is_empty() {
+                    return Err("nested unnest() is not supported yet".into());
+                }
+                let c = self.new_col("unnest", e.ty);
+                out.push((c, l));
+                *e = self.col_expr(c);
+            }
+            ExprKind::Call(_, args) => {
+                for a in args {
+                    self.take_unnests(a, out)?;
+                }
+            }
+            ExprKind::Case(whens, els) => {
+                for (c, r) in whens {
+                    self.take_unnests(c, out)?;
+                    self.take_unnests(r, out)?;
+                }
+                if let Some(x) = els {
+                    self.take_unnests(x, out)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn col_expr(&self, id: ColId) -> Expr {
@@ -865,28 +1675,336 @@ impl<'a> Binder<'a> {
 
     /// Reads a file source: its schema, inferred once per file.
     fn read_source(&mut self, src: &SourceRef, alias: String) -> R<(Plan, Entry)> {
-        let rel_path = src.local_path()?.to_string();
-        let full = self.cat.root.join(&rel_path);
-        let key = (full.clone(), src.format);
-        let schema = match self.schema_cache.get(&key) {
-            Some(s) => s.clone(),
-            None => {
-                if !full.is_file() {
+        let (Location::File(p) | Location::Remote(p)) = &src.location;
+        let spec = ReadSpec {
+            patterns: vec![p.clone()],
+            format: Some(src.format),
+            ..Default::default()
+        };
+        self.read_spec(&spec, alias)
+    }
+
+    /// The schema of one file (cached per file and options).
+    fn file_schema(
+        &mut self,
+        rel: &str,
+        comp: &str,
+        format: Format,
+        csv: &CsvOpts,
+        table: &str,
+    ) -> R<Schema> {
+        let full = self.local_plain(rel, comp)?;
+        let key = (full.clone(), format, csv.clone(), table.to_string());
+        if let Some(s) = self.schema_cache.get(&key) {
+            return Ok(s.clone());
+        }
+        if !full.is_file() {
+            return Err(format!(
+                "{} file `{rel}` not found (paths are relative to the project root)",
+                format.name()
+            ));
+        }
+        let s = crate::source::infer_schema(
+            &full,
+            format,
+            csv,
+            table,
+            &self.cat.root.join("target").join("schemas"),
+        )?;
+        self.schema_cache.insert(key, s.clone());
+        Ok(s)
+    }
+
+    /// A local file to read: a path under the project root, or a remote
+    /// file's downloaded copy (fetched once per compilation).
+    fn local_copy(&mut self, f: &str) -> R<PathBuf> {
+        if !crate::source::is_url(f) {
+            return Ok(self.cat.root.join(f));
+        }
+        if let Some(p) = self.fetched.get(f) {
+            return Ok(p.clone());
+        }
+        let p = crate::source::fetch(f, &self.cat.root.join("target").join("remote"))?;
+        self.fetched.insert(f.to_string(), p.clone());
+        Ok(p)
+    }
+
+    /// A local, uncompressed copy of a file (see `local_copy`), decompressed
+    /// as `comp` says ("auto": by its extension).
+    fn local_plain(&mut self, f: &str, comp: &str) -> R<PathBuf> {
+        let p = self.local_copy(f)?;
+        let kind = match comp {
+            "" | "auto" => crate::source::compression_of(f),
+            "none" => "",
+            k => k,
+        };
+        if kind.is_empty() {
+            return Ok(p);
+        }
+        crate::source::decompress(&p, kind, &self.cat.root.join("target").join("decompressed"))
+    }
+
+    /// Reads files, glob patterns and options of `read_csv(...)` & co.
+    fn read_spec(&mut self, spec: &ReadSpec, alias: String) -> R<(Plan, Entry)> {
+        let format = spec.format.unwrap_or(Format::Csv);
+        let mut files = vec![];
+        for p in &spec.patterns {
+            if crate::source::has_remote_glob(p) {
+                let found = crate::source::remote_glob(p)?;
+                if found.is_empty() {
                     return Err(format!(
-                        "{} file `{rel_path}` not found (paths are relative to the project root)",
-                        src.format.name()
+                        "IO Error: No files found that match the pattern \"{p}\""
                     ));
                 }
-                let s = crate::source::infer_schema(
-                    &full,
-                    src.format,
-                    &self.cat.root.join("target").join("schemas"),
-                )?;
-                self.schema_cache.insert(key, s.clone());
-                s
+                files.extend(found);
+                continue;
             }
+            if crate::source::is_url(p) {
+                crate::source::remote_request(p)?;
+                files.push(p.clone());
+                continue;
+            }
+            let rel = SourceRef::parse(p, Some(format)).local_path()?.to_string();
+            let found = crate::source::expand_glob(&self.cat.root, &rel);
+            if crate::source::has_glob(&rel) && found.is_empty() {
+                return Err(format!(
+                    "IO Error: No files found that match the pattern \"{rel}\""
+                ));
+            }
+            files.extend(found);
+        }
+        if files.is_empty() {
+            return Err("no files to read".into());
+        }
+        let mut csv = spec.csv.clone();
+        if format == Format::Csv && csv.delim.is_none() {
+            let first = self.local_plain(&files[0], &spec.compression)?;
+            csv.delim = Some(crate::source::sniff_delim(&first, &csv));
+        }
+        let positional = format == Format::Csv && (spec.columns.is_some() || !csv.header);
+        let mut cols: Vec<(String, Ty, ColLookup)> = vec![];
+        let mut layout = None;
+        let mut json = None;
+        if format == Format::Json {
+            match &spec.columns {
+                Some(given) => {
+                    for (n, b) in given {
+                        cols.push((n.clone(), Ty::new(*b, true), ColLookup::Name(n.clone())));
+                    }
+                    // DATE and TIMESTAMP columns read with the formats given.
+                    let fmt = |b: &Base| match b {
+                        Base::Date => spec.json.dateformat.clone().unwrap_or_default(),
+                        Base::Timestamp | Base::TimestampTz => {
+                            spec.json.timestampformat.clone().unwrap_or_default()
+                        }
+                        _ => String::new(),
+                    };
+                    let formats: Vec<String> = given.iter().map(|(_, b)| fmt(b)).collect();
+                    json = Some(crate::json::Layout {
+                        array: spec.json.array,
+                        records: spec.json.records.unwrap_or(true),
+                        json_nodes: formats
+                            .iter()
+                            .map(|f| {
+                                if f.is_empty() {
+                                    String::new()
+                                } else {
+                                    "0".into()
+                                }
+                            })
+                            .collect(),
+                        formats,
+                    });
+                }
+                None => {
+                    let mut paths = vec![];
+                    for f in &files {
+                        paths.push(self.local_plain(f, &spec.compression)?);
+                    }
+                    let refs: Vec<&Path> = paths.iter().map(|p| p.as_path()).collect();
+                    let (cs, l) = crate::json::infer(&refs, &spec.json)?;
+                    for (n, t) in cs {
+                        cols.push((n.clone(), t, ColLookup::Name(n)));
+                    }
+                    json = Some(l);
+                }
+            }
+        } else if format == Format::Xlsx {
+            // The first workbook fixes the layout; the others must match it.
+            let first = self.local_copy(&files[0])?;
+            let (sch, l) = crate::xlsx::infer(&first, &spec.xlsx)?;
+            for (i, c) in sch.cols.into_iter().enumerate() {
+                cols.push((c.name, c.ty, ColLookup::Index(i)));
+            }
+            layout = Some(l);
+        } else if let Some(given) = &spec.columns {
+            for (i, (n, b)) in given.iter().enumerate() {
+                cols.push((n.clone(), Ty::new(*b, true), ColLookup::Index(i)));
+            }
+        } else {
+            let mut seen = vec![];
+            for (fi, f) in files.iter().enumerate() {
+                let sch = self.file_schema(f, &spec.compression, format, &csv, &spec.table)?;
+                let mut here = vec![false; cols.len()];
+                for (ci, c) in sch.cols.iter().enumerate() {
+                    let at = cols.iter().position(|x| x.0.eq_ignore_ascii_case(&c.name));
+                    match at {
+                        Some(i) => {
+                            here[i] = true;
+                            let t = &mut cols[i].1;
+                            *t = unify(*t, c.ty)
+                                .unwrap_or(Ty::new(Base::Text, t.nullable || c.ty.nullable));
+                        }
+                        None if fi == 0 || spec.union_by_name => {
+                            let l = if positional {
+                                ColLookup::Index(ci)
+                            } else {
+                                ColLookup::Name(c.name.clone())
+                            };
+                            cols.push((
+                                c.name.clone(),
+                                Ty::new(c.ty.base, c.ty.nullable || fi > 0),
+                                l,
+                            ));
+                            here.push(true);
+                        }
+                        None => {}
+                    }
+                }
+                for (i, h) in here.iter().enumerate() {
+                    if !h {
+                        if !spec.union_by_name {
+                            return Err(format!(
+                                "{f}: column `{}` is missing (union_by_name=true reads it as NULL)",
+                                cols[i].0
+                            ));
+                        }
+                        cols[i].1.nullable = true;
+                    }
+                }
+                seen.push(sch);
+            }
+        }
+        for (i, n) in spec.names.iter().enumerate() {
+            match cols.get_mut(i) {
+                Some(c) => c.0 = n.clone(),
+                None => return Err(format!("more names than columns: `{n}`")),
+            }
+        }
+        for (i, (name, b)) in spec.types.iter().enumerate() {
+            let c = match name {
+                Some(n) => cols
+                    .iter_mut()
+                    .find(|c| c.0.eq_ignore_ascii_case(n))
+                    .ok_or_else(|| format!("types: no column `{n}`"))?,
+                None => cols
+                    .get_mut(i)
+                    .ok_or_else(|| format!("types: more types than columns"))?,
+            };
+            c.1.base = *b;
+        }
+        if spec.all_varchar {
+            for c in &mut cols {
+                c.1.base = Base::Text;
+            }
+        }
+        if let Some(n) = &spec.filename {
+            cols.push((n.clone(), Ty::non_null(Base::Text), ColLookup::FileName));
+        }
+        // Hive partitions: detected when every file has `key=value`
+        // directories with the same keys.
+        let parts: Vec<Vec<(String, Option<String>)>> =
+            files.iter().map(|f| crate::source::hive_parts(f)).collect();
+        let keys = |p: &Vec<(String, Option<String>)>| -> BTreeSet<String> {
+            p.iter().map(|(k, _)| k.clone()).collect()
         };
-        Ok(self.scan(rel_path, src.format, schema, alias))
+        let hive = spec.hive.unwrap_or_else(|| {
+            !parts[0].is_empty() && parts.iter().all(|p| keys(p) == keys(&parts[0]))
+        });
+        if hive {
+            let all: BTreeSet<String> = parts.iter().flat_map(keys).collect();
+            for k in all {
+                let vals: Vec<&str> = parts
+                    .iter()
+                    .flat_map(|p| {
+                        p.iter()
+                            .filter(|(pk, _)| *pk == k)
+                            .filter_map(|(_, v)| v.as_deref())
+                    })
+                    .collect();
+                let given = spec
+                    .hive_types
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(&k))
+                    .map(|(_, b)| *b);
+                let b = given.unwrap_or_else(|| {
+                    if spec.hive_no_autocast || vals.is_empty() {
+                        Base::Text
+                    } else if vals
+                        .iter()
+                        .all(|v| crate::temporal::parse_date(v).is_some())
+                    {
+                        Base::Date
+                    } else if vals
+                        .iter()
+                        .all(|v| crate::temporal::parse_timestamp(v).is_some())
+                    {
+                        Base::Timestamp
+                    } else if vals.iter().all(|v| v.parse::<i64>().is_ok()) {
+                        Base::BIGINT
+                    } else if vals
+                        .iter()
+                        .all(|v| v.parse::<f64>().is_ok_and(|f| f.is_finite()))
+                    {
+                        Base::Float
+                    } else {
+                        Base::Text
+                    }
+                });
+                let c = (k.clone(), Ty::new(b, true), ColLookup::Hive(k.clone()));
+                // A partition key that is also a file column replaces it.
+                match cols
+                    .iter_mut()
+                    .find(|x| x.0.eq_ignore_ascii_case(&k) && x.2 != ColLookup::FileName)
+                {
+                    Some(x) => *x = (x.0.clone(), c.1, c.2),
+                    None => cols.push(c),
+                }
+            }
+        }
+        let schema = Schema {
+            cols: cols
+                .iter()
+                .map(|(n, t, _)| crate::types::Col {
+                    name: n.clone(),
+                    ty: *t,
+                })
+                .collect(),
+            order: vec![],
+        };
+        let src = Source {
+            files: spec.patterns.clone(),
+            format,
+            schema,
+            lookup: cols.into_iter().map(|c| c.2).collect(),
+            csv,
+            union_by_name: spec.union_by_name,
+            table: spec.table.clone(),
+            xlsx: layout,
+            json,
+            compression: spec.compression.clone(),
+            db: None,
+            slot: None,
+        };
+        Ok(self.scan_source(src, alias))
+    }
+
+    /// Reads a table written by a script.
+    fn scan_table(&mut self, t: &TableInfo, alias: String) -> (Plan, Entry) {
+        let (plan, entry) = self.scan(t.path.clone(), t.format, t.schema.clone(), alias);
+        // (`scan` adds the source last.)
+        self.sources.last_mut().expect("a source").slot = t.slot;
+        (plan, entry)
     }
 
     fn scan(
@@ -896,6 +2014,33 @@ impl<'a> Binder<'a> {
         schema: Schema,
         alias: String,
     ) -> (Plan, Entry) {
+        let lookup = schema
+            .cols
+            .iter()
+            .map(|c| ColLookup::Name(c.name.clone()))
+            .collect();
+        let src = Source {
+            files: vec![path],
+            format,
+            schema,
+            lookup,
+            csv: CsvOpts {
+                delim: Some(b','),
+                ..Default::default()
+            },
+            union_by_name: false,
+            table: String::new(),
+            xlsx: None,
+            json: None,
+            compression: "auto".into(),
+            db: None,
+            slot: None,
+        };
+        self.scan_source(src, alias)
+    }
+
+    fn scan_source(&mut self, src: Source, alias: String) -> (Plan, Entry) {
+        let schema = &src.schema;
         let cols: Vec<(usize, ColId)> = schema
             .cols
             .iter()
@@ -912,16 +2057,300 @@ impl<'a> Binder<'a> {
                 .collect(),
             hidden: BTreeSet::new(),
         };
-        self.sources.push(Source {
-            path,
-            format,
-            schema,
-        });
+        self.sources.push(src);
         let source = self.sources.len() - 1;
         (Plan::Scan { source, cols }, entry)
     }
 
+    /// `db.table` or `db.schema.table` of a database attached by ATTACH.
+    fn attached_table(&mut self, name: &ObjectName, alias: &str) -> Option<R<(Plan, Entry)>> {
+        let parts: Vec<String> = name
+            .0
+            .iter()
+            .map(|p| p.as_ident().map_or(p.to_string(), |i| i.value.clone()))
+            .collect();
+        if !(2..=3).contains(&parts.len()) {
+            return None;
+        }
+        let a = self
+            .cat
+            .attach
+            .iter()
+            .find(|a| a.alias.eq_ignore_ascii_case(&parts[0]))?;
+        let table = parts.last().unwrap().clone();
+        Some(match a.kind {
+            crate::source::AttachKind::Postgres => {
+                let schema = if parts.len() == 3 {
+                    parts[1].as_str()
+                } else {
+                    "public"
+                };
+                crate::postgres::table_schema(&a.target, schema, &table).map(|(s, l)| {
+                    self.scan_db(Format::Postgres, &a.target, s, l, alias.to_string())
+                })
+            }
+            crate::source::AttachKind::Mysql => {
+                // The schema is a database (by default the connection's).
+                let db = (parts.len() == 3).then(|| parts[1].as_str());
+                crate::mysql::table_schema(&a.target, db, &table)
+                    .map(|(s, l)| self.scan_db(Format::Mysql, &a.target, s, l, alias.to_string()))
+            }
+            crate::source::AttachKind::Duckdb
+                if crate::duckdb::is_duckdb_file(&self.cat.root.join(&a.target))
+                    || !self.cat.root.join(&a.target).is_file() =>
+            {
+                let schema = if parts.len() == 3 {
+                    parts[1].as_str()
+                } else {
+                    "main"
+                };
+                let target = a.target.clone();
+                crate::duckdb::table_schema(&self.cat.root, &target, schema, &table)
+                    .map(|(s, l)| self.scan_db(Format::DuckDb, &target, s, l, alias.to_string()))
+            }
+            // Untyped: a SQLite file (by its header), as DuckDB finds it.
+            crate::source::AttachKind::Sqlite | crate::source::AttachKind::Duckdb => {
+                if parts.len() == 3 && !parts[1].eq_ignore_ascii_case("main") {
+                    return Some(Err(format!(
+                        "Catalog Error: Table with name {} does not exist!",
+                        name
+                    )));
+                }
+                let spec = ReadSpec {
+                    patterns: vec![a.target.clone()],
+                    table,
+                    format: Some(Format::Sqlite),
+                    ..Default::default()
+                };
+                self.read_spec(&spec, alias.to_string())
+            }
+        })
+    }
+
+    /// An outer join of numbered sides (`lid`, `rid`), joined on the
+    /// conjuncts without subqueries reading both sides, becomes the outer
+    /// join on all of `cond`: pairs for which `cond` holds, then each left
+    /// (LEFT, FULL) and right (RIGHT, FULL) row without such a pair, once,
+    /// NULL-extended. The sides' columns get new ids (in `entries` and
+    /// `rentries`).
+    #[allow(clippy::too_many_arguments)]
+    fn outer_match(
+        &mut self,
+        plan: Plan,
+        kind: JoinKind,
+        cond: Expr,
+        lid: ColId,
+        rid: ColId,
+        entries: &mut [Entry],
+        rentries: &mut [Entry],
+    ) -> R<Plan> {
+        let b = Ty::non_null(Base::Bool);
+        let big = Ty::non_null(Base::BIGINT);
+        let not_null = |e: Expr| Expr {
+            kind: ExprKind::Call(Func::IsNotNull, vec![e]),
+            ty: b,
+        };
+        let int = |i: i128| Expr::lit(Lit::Int(i), big);
+        // A matching pair: both sides present and the condition true.
+        let m = fns::scalar("coalesce", vec![cond, bool_lit(false)])?;
+        let m = fns::binary(Func::And, m, not_null(self.col_expr(lid)))?;
+        let m = fns::binary(Func::And, m, not_null(self.col_expr(rid)))?;
+        let mcol = self.new_col("match", b);
+        let mut exprs: Vec<(ColId, Expr)> = plan
+            .output()
+            .into_iter()
+            .map(|c| (c, self.col_expr(c)))
+            .collect();
+        exprs.push((mcol, m));
+        let mut plan = Plan::Project {
+            input: Box::new(plan),
+            exprs,
+        };
+        // Per row of a side: its matching pairs, and its first pair.
+        let unmatched = |b: &mut Self, plan: Plan, id: ColId| -> R<(Plan, Expr)> {
+            let n = b.new_col("matches", big);
+            let rn = b.new_col("pair", big);
+            let f = |kind, filter| WinFunc {
+                kind,
+                args: vec![],
+                param: 0,
+                params: vec![],
+                frame: DEFAULT_FRAME,
+                ty: big,
+                filter,
+                distinct: false,
+                ignore_nulls: false,
+                arg_order: vec![],
+            };
+            let plan = Plan::Window {
+                input: Box::new(plan),
+                partition: vec![id],
+                order: vec![],
+                funcs: vec![
+                    (n, f(WinKind::Agg(AggKind::CountStar), Some(mcol))),
+                    (rn, f(WinKind::RowNumber, None)),
+                ],
+            };
+            let p = fns::binary(Func::Eq, b.col_expr(n), int(0))?;
+            let p = fns::binary(Func::And, p, fns::binary(Func::Eq, b.col_expr(rn), int(1))?)?;
+            let p = fns::binary(Func::And, p, not_null(b.col_expr(id)))?;
+            Ok((plan, p))
+        };
+        let mut keep_left = None;
+        let mut keep_right = None;
+        if matches!(kind, JoinKind::Left | JoinKind::Full) {
+            let (p, c) = unmatched(self, plan, lid)?;
+            plan = p;
+            keep_left = Some(c);
+        }
+        if matches!(kind, JoinKind::Right | JoinKind::Full) {
+            let (p, c) = unmatched(self, plan, rid)?;
+            plan = p;
+            keep_right = Some(c);
+        }
+        // Each joined row as up to three rows: the pair, its left side
+        // alone, its right side alone; `k` tells which.
+        let ids = |es: &[Entry]| {
+            let mut v: Vec<ColId> = vec![];
+            for e in es {
+                for c in &e.cols {
+                    if !v.contains(&c.1) {
+                        v.push(c.1);
+                    }
+                }
+            }
+            v
+        };
+        let (lids, rids) = (ids(entries), ids(rentries));
+        let k = self.new_col("variant", big);
+        let mut cols = vec![k];
+        let mut map: HashMap<ColId, ColId> = HashMap::new();
+        for c in lids.iter().chain(&rids) {
+            let info = self.cols[*c].clone();
+            let n = self.new_col(&info.name, Ty::new(info.ty.base, true));
+            map.insert(*c, n);
+            cols.push(n);
+        }
+        let null = |b: &Self, c: ColId| Expr::lit(Lit::Null, Ty::new(b.cols[c].ty.base, true));
+        let set = |b: &Self, v: i128, l: bool, r: bool| {
+            let mut s = vec![int(v)];
+            s.extend(
+                lids.iter()
+                    .map(|c| if l { b.col_expr(*c) } else { null(b, *c) }),
+            );
+            s.extend(
+                rids.iter()
+                    .map(|c| if r { b.col_expr(*c) } else { null(b, *c) }),
+            );
+            s
+        };
+        let kis = |b: &Self, v: i128| fns::binary(Func::Eq, b.col_expr(k), int(v));
+        let mut sets = vec![set(self, 0, true, true)];
+        let mut pred = fns::binary(Func::And, kis(self, 0)?, self.col_expr(mcol))?;
+        if let Some(c) = keep_left {
+            sets.push(set(self, 1, true, false));
+            pred = fns::binary(Func::Or, pred, fns::binary(Func::And, kis(self, 1)?, c)?)?;
+        }
+        if let Some(c) = keep_right {
+            sets.push(set(self, 2, false, true));
+            pred = fns::binary(Func::Or, pred, fns::binary(Func::And, kis(self, 2)?, c)?)?;
+        }
+        let plan = Plan::Filter {
+            input: Box::new(Plan::Expand {
+                input: Box::new(plan),
+                cols,
+                sets,
+            }),
+            pred,
+        };
+        for e in entries.iter_mut().chain(rentries.iter_mut()) {
+            for c in e.cols.iter_mut() {
+                c.1 = map[&c.1];
+            }
+            e.hidden = e.hidden.iter().map(|h| map[h]).collect();
+        }
+        Ok(plan)
+    }
+
+    /// `postgres_query('db', 'SELECT …')` / `mysql_query(…)`: a query run
+    /// by the database.
+    fn db_query(&mut self, fname: &str, args: &[FunctionArg], alias: String) -> R<(Plan, Entry)> {
+        let kind = if fname == "mysql_query" {
+            crate::source::AttachKind::Mysql
+        } else {
+            crate::source::AttachKind::Postgres
+        };
+        let strs: Vec<String> = args
+            .iter()
+            .map(|a| match a {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(ast::Expr::Value(v))) => {
+                    match &v.value {
+                        Value::SingleQuotedString(s) => Ok(s.clone()),
+                        _ => Err(()),
+                    }
+                }
+                _ => Err(()),
+            })
+            .collect::<Result<_, _>>()
+            .map_err(|_| format!("{fname} needs two strings: the attached database and a query"))?;
+        let [db, sql] = strs.as_slice() else {
+            return Err(format!(
+                "{fname} needs two strings: the attached database and a query"
+            ));
+        };
+        let Some(a) = self
+            .cat
+            .attach
+            .iter()
+            .find(|a| a.alias.eq_ignore_ascii_case(db) && a.kind == kind)
+        else {
+            return Err(format!(
+                "Binder Error: Failed to find attached database \"{db}\" referenced in {fname}"
+            ));
+        };
+        let target = a.target.clone();
+        if kind == crate::source::AttachKind::Mysql {
+            let (s, l) = crate::mysql::query_schema(&target, sql)?;
+            return Ok(self.scan_db(Format::Mysql, &target, s, l, alias));
+        }
+        let (s, l) = crate::postgres::query_schema(&target, sql)?;
+        Ok(self.scan_db(Format::Postgres, &target, s, l, alias))
+    }
+
+    fn scan_db(
+        &mut self,
+        format: Format,
+        conninfo: &str,
+        schema: Schema,
+        layout: crate::postgres::Layout,
+        alias: String,
+    ) -> (Plan, Entry) {
+        let lookup = schema
+            .cols
+            .iter()
+            .map(|c| ColLookup::Name(c.name.clone()))
+            .collect();
+        let src = Source {
+            files: vec![conninfo.to_string()],
+            format,
+            schema,
+            lookup,
+            csv: CsvOpts::default(),
+            union_by_name: false,
+            table: String::new(),
+            xlsx: None,
+            json: None,
+            compression: "none".into(),
+            db: Some(layout),
+            slot: None,
+        };
+        self.scan_source(src, alias)
+    }
+
     fn table(&mut self, name: &ObjectName, alias: String) -> R<(Plan, Entry)> {
+        if let Some(r) = self.attached_table(name, &alias) {
+            return r;
+        }
         match table_ref(name) {
             TableRef::Name(n) => {
                 let cte = self.cte_scope.iter().rev().find_map(|f| {
@@ -948,7 +2377,11 @@ impl<'a> Binder<'a> {
                     };
                     return Ok((Plan::CteRef { cte: idx, cols }, entry));
                 }
-                // A model read by another model is materialized as Parquet.
+                if let Some(t) = self.cat.tables.get(&crate::project::name_key(&n)) {
+                    let t = t.clone();
+                    return Ok(self.scan_table(&t, alias));
+                }
+                // A query read by another query is materialized as Parquet.
                 if let Some((k, schema)) = lookup(self.cat.models, &n) {
                     let path = format!("{}/{}.parquet", self.cat.out_dir, k);
                     return Ok(self.scan(path, Format::Parquet, schema.clone(), alias));
@@ -957,9 +2390,15 @@ impl<'a> Binder<'a> {
                     let p = p.to_string_lossy().replace('\\', "/");
                     return self.read_source(&SourceRef::parse(&p, None), alias);
                 }
-                Err(format!("unknown table `{n}` (not a CTE, model or seed)"))
+                Err(format!("unknown table `{n}` (not a CTE, query or seed)"))
             }
-            TableRef::Path(p) => self.read_source(&SourceRef::parse(&p, None), alias),
+            TableRef::Path(p) => {
+                if let Some(t) = self.cat.tables.get(&crate::project::path_key(&p)) {
+                    let t = t.clone();
+                    return Ok(self.scan_table(&t, alias));
+                }
+                self.read_source(&SourceRef::parse(&p, None), alias)
+            }
         }
     }
 
@@ -976,29 +2415,18 @@ impl<'a> Binder<'a> {
                 let (plan, entry) =
                     if let (Some(args), "range" | "generate_series") = (args, fname.as_str()) {
                         self.range(&fname, &args.args)?
+                    } else if let (Some(args), "postgres_query" | "mysql_query") =
+                        (args, fname.as_str())
+                    {
+                        self.db_query(&fname, &args.args, fname.clone())?
                     } else if let Some(args) = args {
                         let Some(format) = Format::of_function(&fname) else {
                             return Err(format!("unsupported table function: {f}"));
                         };
-                        let path = match args.args.first() {
-                            Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(
-                                ast::Expr::Value(ast::ValueWithSpan {
-                                    value: Value::SingleQuotedString(p),
-                                    ..
-                                }),
-                            ))) => p.clone(),
-                            _ => {
-                                return Err(format!(
-                                    "{fname} expects a file path as a string literal: {f}"
-                                ))
-                            }
-                        };
-                        if args.args.len() > 1 {
-                            return Err(format!("{fname} options are not supported yet: {f}"));
-                        }
-                        let src = SourceRef::parse(&path, Some(format));
-                        let d = src.default_alias();
-                        self.read_source(&src, d)?
+                        let spec = read_args(&fname, format, &args.args)
+                            .map_err(|e| format!("{e}: {f}"))?;
+                        let d = SourceRef::parse(&spec.patterns[0], Some(format)).default_alias();
+                        self.read_spec(&spec, d)?
                     } else {
                         self.table(name, default)?
                     };
@@ -1207,11 +2635,16 @@ impl<'a> Binder<'a> {
                             rplan = side(self, rplan, p)?;
                         } else if refs.is_subset(&lcols) {
                             plan = side(self, plan, p)?;
-                        } else if kind == JoinKind::Inner {
+                        } else if matches!(
+                            kind,
+                            JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full
+                        ) {
+                            // Inner: a filter over the join; outer: see
+                            // `outer_match`.
                             post.push(p);
                         } else {
                             return Err(
-                                "a subquery in an outer join's condition that reads both sides is not supported yet"
+                                "a subquery that reads both sides of a semi or anti join's condition is not supported yet"
                                     .into(),
                             );
                         }
@@ -1231,6 +2664,17 @@ impl<'a> Binder<'a> {
                     }
                 }
                 (Some(_), None) => unreachable!(),
+            };
+            // An outer join whose condition has subqueries reading both
+            // sides: each side's rows are numbered (see `outer_match`).
+            let numbered = if post_filter.is_some() && kind != JoinKind::Inner {
+                let lid = self.new_col("left_row", Ty::non_null(Base::BIGINT));
+                let rid = self.new_col("right_row", Ty::non_null(Base::BIGINT));
+                plan = number_rows(plan, lid);
+                rplan = number_rows(rplan, rid);
+                Some((lid, rid))
+            } else {
+                None
             };
             // NULL-extended sides get new, nullable column ids.
             let mut remap = vec![];
@@ -1263,13 +2707,59 @@ impl<'a> Binder<'a> {
                 on,
                 remap,
             };
-            if let Some((post, cond)) = post_filter {
-                self.pending = post;
-                plan = self.apply_pending(plan)?;
-                plan = Plan::Filter {
-                    input: Box::new(plan),
-                    pred: cond,
-                };
+            if let Some((mut post, cond)) = post_filter {
+                if let Some((lid, rid)) = numbered {
+                    // The condition reads the NULL-extended sides' new ids.
+                    // The subqueries keep their non-null types: a missing
+                    // side reads as a placeholder value (such rows never
+                    // match).
+                    let sub: HashMap<ColId, Expr> =
+                        map.iter().map(|(o, n)| (*o, self.col_expr(*n))).collect();
+                    let mut placeholder: HashMap<ColId, Expr> = HashMap::new();
+                    for (o, n) in &map {
+                        let ty = self.cols[*o].ty;
+                        let x = self.col_expr(*n);
+                        placeholder.insert(
+                            *o,
+                            if ty.nullable {
+                                x
+                            } else {
+                                let z = zero_lit(ty.base).ok_or_else(|| {
+                                    format!(
+                                        "a subquery in an outer join's condition that reads a {} column of both sides is not supported yet",
+                                        ty.base.sql_name()
+                                    )
+                                })?;
+                                Expr {
+                                    kind: ExprKind::Call(Func::Coalesce, vec![x, z]),
+                                    ty,
+                                }
+                            },
+                        );
+                    }
+                    for p in post.iter_mut() {
+                        p.on = p.on.take().map(|on| crate::ir::subst(on, &placeholder));
+                    }
+                    let cond = crate::ir::subst(cond, &sub);
+                    self.pending = post;
+                    plan = self.apply_pending(plan)?;
+                    plan = self.outer_match(
+                        plan,
+                        kind,
+                        cond,
+                        new(lid),
+                        new(rid),
+                        &mut entries,
+                        &mut rentries,
+                    )?;
+                } else {
+                    self.pending = post;
+                    plan = self.apply_pending(plan)?;
+                    plan = Plan::Filter {
+                        input: Box::new(plan),
+                        pred: cond,
+                    };
+                }
             }
             // The unqualified USING column is the left one (INNER, LEFT), the
             // right one (RIGHT) or COALESCE of both (FULL); qualified names
@@ -1349,6 +2839,8 @@ impl<'a> Binder<'a> {
         }
         let mut acc: Option<(Plan, Vec<Entry>)> = None;
         for twj in from {
+            let fixed = rewrite_unnest_twj(twj, acc.is_some())?;
+            let twj = fixed.as_ref().unwrap_or(twj);
             if let (
                 Some((lp, le)),
                 TableFactor::Derived {
@@ -1539,6 +3031,9 @@ impl<'a> Binder<'a> {
                 SelectItem::ExprWithAlias { expr, alias } if has_columns_expr(expr) => {
                     self.columns_items(expr, Some(&alias.value), &scope, &mut items)?
                 }
+                SelectItem::UnnamedExpr(e) if self.unnest_items(e, None, &scope, &mut items)? => {}
+                SelectItem::ExprWithAlias { expr, alias }
+                    if self.unnest_items(expr, Some(&alias.value), &scope, &mut items)? => {}
                 SelectItem::UnnamedExpr(e) => {
                     items.push((expr_name(e), Item::Expr(std::borrow::Cow::Borrowed(e))))
                 }
@@ -1989,6 +3484,19 @@ impl<'a> Binder<'a> {
                 pred,
             };
         }
+        // unnest() in the SELECT list: a Plan::Unnest under the projection.
+        let mut un: Vec<(ColId, Expr)> = vec![];
+        for e in outs.iter_mut().map(|o| &mut o.1).chain(hidden.iter_mut()) {
+            self.take_unnests(e, &mut un)?;
+        }
+        if !un.is_empty() {
+            let (cols, lists) = un.into_iter().unzip();
+            plan = Plan::Unnest {
+                input: Box::new(plan),
+                cols,
+                lists,
+            };
+        }
         let mut exprs: Vec<(ColId, Expr)> = vec![];
         for (name, e) in &outs {
             let id = self.new_col(name, e.ty);
@@ -2368,6 +3876,21 @@ impl<'a> Binder<'a> {
                     }
                 }
             }
+            E::Identifier(id)
+                if self
+                    .lambda_params
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case(&id.value)) =>
+            {
+                let c = self
+                    .lambda_params
+                    .iter()
+                    .rev()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(&id.value))
+                    .unwrap()
+                    .1;
+                self.col_expr(c)
+            }
             E::Identifier(id) => match self.lookup(cx.scope, None, &id.value)? {
                 Some(c) => self.col_expr(c),
                 None => {
@@ -2406,11 +3929,89 @@ impl<'a> Binder<'a> {
                     res => match self.lookup_outer(Some(q), n) {
                         Some(c) => self.col_expr(c),
                         None => {
-                            res?;
-                            return Err(self.unknown_column(cx.scope, &format!("{q}.{n}")));
+                            // A STRUCT column's fields: `t.col.f...` or `col.f...`.
+                            let mut found = None;
+                            if k >= 3 {
+                                if let Ok(Some(c)) =
+                                    self.lookup(cx.scope, Some(&ids[0].value), &ids[1].value)
+                                {
+                                    found = Some((c, 2));
+                                } else if let Some(c) =
+                                    self.lookup_outer(Some(&ids[0].value), &ids[1].value)
+                                {
+                                    found = Some((c, 2));
+                                }
+                            }
+                            if found.is_none() {
+                                if let Ok(Some(c)) = self.lookup(cx.scope, None, &ids[0].value) {
+                                    found = Some((c, 1));
+                                } else if let Some(c) = self.lookup_outer(None, &ids[0].value) {
+                                    found = Some((c, 1));
+                                }
+                            }
+                            match found {
+                                Some((c, at)) if self.cols[c].ty.base.fields().is_some() => {
+                                    let mut x = self.col_expr(c);
+                                    for f in &ids[at..] {
+                                        x = crate::nested::field(x, &f.value)?;
+                                    }
+                                    x
+                                }
+                                _ => {
+                                    res?;
+                                    return Err(self.unknown_column(cx.scope, &format!("{q}.{n}")));
+                                }
+                            }
                         }
                     },
                 }
+            }
+            E::Array(a) => {
+                let elems = a
+                    .elem
+                    .iter()
+                    .map(|x| self.expr(x, cx))
+                    .collect::<R<Vec<_>>>()?;
+                crate::nested::list_value(elems)?
+            }
+            E::Dictionary(fields) => {
+                let mut fs = vec![];
+                for f in fields {
+                    fs.push((f.key.value.clone(), self.expr(&f.value, cx)?));
+                }
+                crate::nested::struct_pack(fs)?
+            }
+            E::Map(m) => {
+                let mut ps = vec![];
+                for en in &m.entries {
+                    ps.push((self.expr(&en.key, cx)?, self.expr(&en.value, cx)?));
+                }
+                crate::nested::map_value(ps)?
+            }
+            E::CompoundFieldAccess { root, access_chain } => {
+                let mut x = self.expr(root, cx)?;
+                for a in access_chain {
+                    x = match a {
+                        ast::AccessExpr::Dot(ast::Expr::Identifier(id)) => {
+                            crate::nested::field(x, &id.value)?
+                        }
+                        ast::AccessExpr::Subscript(ast::Subscript::Index { index }) => {
+                            let i = self.expr(index, cx)?;
+                            crate::nested::index(x, i)?
+                        }
+                        ast::AccessExpr::Subscript(ast::Subscript::Slice {
+                            lower_bound,
+                            upper_bound,
+                            stride: None,
+                        }) => {
+                            let b = lower_bound.as_ref().map(|b| self.expr(b, cx)).transpose()?;
+                            let e = upper_bound.as_ref().map(|b| self.expr(b, cx)).transpose()?;
+                            crate::nested::slice(x, b, e)?
+                        }
+                        other => return Err(format!("unsupported subscript: {other}")),
+                    };
+                }
+                x
             }
             E::Value(v) => literal(v)?,
             E::Nested(inner) => self.expr(inner, cx)?,
@@ -2425,7 +4026,7 @@ impl<'a> Binder<'a> {
                         x.ty.base.sql_name()
                     ));
                 }
-                let mut coll = 0;
+                let mut coll = 0u16;
                 let parts: Vec<String> = collation
                     .0
                     .iter()
@@ -2436,7 +4037,28 @@ impl<'a> Binder<'a> {
                         "nocase" => crate::types::COLL_NOCASE,
                         "noaccent" => crate::types::COLL_NOACCENT,
                         "c" | "posix" | "binary" => 0,
-                        other => return Err(format!("unsupported collation: {other}")),
+                        "nfc" if crate::types::has_icu(coll) => {
+                            return Err(format!(
+                                "Binder Error: Cannot combine collation types and \"{part}\""
+                            ))
+                        }
+                        "nfc" => crate::types::COLL_NFC,
+                        other => match crate::types::icu_coll(other) {
+                            Some(_)
+                                if crate::types::has_icu(coll)
+                                    || coll & crate::types::COLL_NFC != 0 =>
+                            {
+                                return Err(format!(
+                                    "Binder Error: Cannot combine collation types and \"{part}\""
+                                ))
+                            }
+                            Some(c) => c,
+                            None => {
+                                return Err(format!(
+                                    "Catalog Error: Collation with name {part} does not exist!"
+                                ))
+                            }
+                        },
                     };
                 }
                 x.ty = x.ty.with_coll(coll);
@@ -2484,6 +4106,13 @@ impl<'a> Binder<'a> {
                     B::PGILikeMatch | B::PGNotILikeMatch => {
                         fns::like(l, r, true, matches!(op, B::PGNotILikeMatch))?
                     }
+                    BinaryOperator::StringConcat
+                        if l.ty.base.elem().is_some() || r.ty.base.elem().is_some() =>
+                    {
+                        fns::scalar("list_concat", vec![l, r])?
+                    }
+                    B::Arrow => fns::scalar("json_extract", vec![l, r])?,
+                    B::LongArrow => fns::scalar("json_extract_string", vec![l, r])?,
                     _ => fns::binary(binop_func(op)?, l, r)?,
                 }
             }
@@ -2681,8 +4310,16 @@ impl<'a> Binder<'a> {
                 let base = fns::type_base(&data_type.to_string())?;
                 let t = Expr::lit(Lit::Text(value.clone()), Ty::non_null(Base::Text));
                 let x = fns::cast(t, base);
-                // TIMESTAMPTZ literals depend on the session time zone.
-                if !matches!(x.kind, ExprKind::Lit(_)) && base != Base::TimestampTz {
+                // TIMESTAMPTZ and TIMETZ literals depend on the session
+                // time zone (TIMETZ ones are checked here, read when the
+                // program runs).
+                let ok = match base {
+                    Base::TimestampTz => true,
+                    Base::TimeTz => timetz_syntax(&value),
+                    Base::Blob => blob_syntax(&value),
+                    _ => matches!(x.kind, ExprKind::Lit(_)),
+                };
+                if !ok {
                     return Err(format!(
                         "Conversion Error: invalid {} literal '{value}'",
                         base.sql_name()
@@ -2835,6 +4472,56 @@ impl<'a> Binder<'a> {
         }
         if f.null_treatment.is_some() {
             return Err(format!("unsupported function syntax: {f}"));
+        }
+        if name == "struct_pack" {
+            let FunctionArguments::List(l) = &f.args else {
+                return Err(format!("struct_pack() needs named arguments: {f}"));
+            };
+            let mut fields = vec![];
+            for a in &l.args {
+                let (n, e) = match a {
+                    FunctionArg::Named {
+                        name,
+                        arg: FunctionArgExpr::Expr(e),
+                        ..
+                    } => (name.value.clone(), e),
+                    FunctionArg::ExprNamed {
+                        name: ast::Expr::Identifier(name),
+                        arg: FunctionArgExpr::Expr(e),
+                        ..
+                    } => (name.value.clone(), e),
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => (expr_name(e), e),
+                    _ => return Err(format!("unsupported struct_pack argument `{a}`")),
+                };
+                fields.push((n, self.expr(e, cx)?));
+            }
+            return crate::nested::struct_pack(fields);
+        }
+        if let Some(kind) = lambda_kind(&name) {
+            return self.lambda_call(f, &name, kind, cx);
+        }
+        if name == "unnest" {
+            // A placeholder, replaced by a column of a Plan::Unnest under
+            // the SELECT list (see `take_unnests`).
+            let (raw, _, _) = func_args(f)?;
+            if raw.len() != 1 {
+                return Err(format!("unnest() takes one list: {f}"));
+            }
+            let mut l = self.expr(raw[0], cx)?;
+            if l.ty.base == Base::Null {
+                l = fns::cast(l, Base::list(Ty::new(Base::INTEGER, true)));
+            }
+            let Some(t) = l.ty.base.elem() else {
+                return Err(if l.ty.base.fields().is_some() {
+                    format!("unnest() of a STRUCT is not supported yet: {f}")
+                } else {
+                    format!("unnest() needs a LIST: {f}")
+                });
+            };
+            return Ok(Expr {
+                kind: ExprKind::Call(Func::Rt("__unnest"), vec![l]),
+                ty: Ty::new(t.base, true),
+            });
         }
         let (raw, star, distinct) = func_args(f)?;
         // percentile_cont(q) WITHIN GROUP (ORDER BY x): quantile_cont(x, q),
@@ -2991,7 +4678,7 @@ fn literal(v: &Value) -> R<Expr> {
             if let Ok(i) = n.parse::<i128>() {
                 Expr::lit(Lit::Int(i), Ty::non_null(Base::Int(IntW::of_literal(i))))
             } else if let Some((v, w, sc)) = crate::temporal::parse_decimal(n).filter(|_| !sci) {
-                // `1.50` is DECIMAL(3,2), as in DuckDB.
+                // `1.50` is DECIMAL(3,2).
                 Expr::lit(Lit::Decimal(v), Ty::non_null(Base::Decimal(w, sc)))
             } else if let Ok(f) = n.parse::<f64>() {
                 Expr::lit(Lit::Float(f), Ty::non_null(Base::Float))
@@ -3837,7 +5524,7 @@ impl<'a> Binder<'a> {
                 let mut out = vec![];
                 let mut ty = Ty::new(x.ty.base, true);
                 if n == 3 {
-                    // The default is cast to the value's type (DuckDB).
+                    // The default is cast to the value's type.
                     let mut d = args.remove(1);
                     unify(x.ty, d.ty).ok_or_else(|| {
                         type_err("lag / lead default has the wrong type", &[&x, &d])
@@ -4077,7 +5764,7 @@ impl<'a> Binder<'a> {
                     work.len()
                 ));
             }
-            // The base decides the column types (DuckDB); the step's values
+            // The base decides the column types; the step's values
             // are cast to them, and may only add nullability.
             let mut uni = vec![];
             for (i, (t, c)) in tys.iter().zip(&sout).enumerate() {
@@ -4290,7 +5977,7 @@ fn has_columns_expr(e: &ast::Expr) -> bool {
 }
 
 /// The expression with qualified column names reduced to the column, for
-/// naming `COLUMNS(...)` results like DuckDB (`max(x)`).
+/// naming `COLUMNS(...)` results (`max(x)`).
 fn strip_qualifiers(e: &ast::Expr) -> ast::Expr {
     let mut x = e.clone();
     let _ = ast::visit_expressions_mut(&mut x, |y| {
@@ -4805,5 +6492,426 @@ impl Binder<'_> {
             return Err("a window frame offset is out of range".into());
         }
         Ok(lit)
+    }
+}
+
+// ------------------------------------------------------------------ writes
+//
+// A script's CREATE / INSERT / UPDATE / DELETE (see dml.rs) is bound as a
+// query whose rows are the table's new contents, plus a last BOOLEAN column
+// marking the rows the statement affected (`WriteOut`).
+
+/// A statement of a script, as dml.rs prepares it.
+pub enum WriteStmt<'q> {
+    /// `CREATE TABLE … AS query`.
+    Create(&'q Query),
+    /// `CREATE TABLE (columns)`: no rows.
+    Empty,
+    /// `INSERT INTO t [(columns) | BY NAME] query` (`None`: DEFAULT VALUES).
+    Insert {
+        src: Option<&'q Query>,
+        columns: Vec<String>,
+        by_name: bool,
+    },
+    /// `UPDATE t [AS a] SET col = e, … [FROM …] [WHERE p]`: the assigned
+    /// columns by index.
+    Update {
+        alias: Option<String>,
+        set: Vec<(usize, &'q ast::Expr)>,
+        from: &'q [TableWithJoins],
+        selection: Option<&'q ast::Expr>,
+    },
+    /// `DELETE FROM t [AS a] [USING …] [WHERE p]`.
+    Delete {
+        alias: Option<String>,
+        using: &'q [TableWithJoins],
+        selection: Option<&'q ast::Expr>,
+    },
+}
+
+/// The new contents of table `t` (its key in `cat.tables` is `key`) after
+/// statement `w`. For `Create`, `t`'s columns are the query's.
+pub fn bind_write(w: &WriteStmt, t: &TableInfo, key: &str, cat: &Catalog) -> R<Program> {
+    let mut b = Binder::new(cat);
+    let target = match key.strip_prefix('\'') {
+        Some(p) => format!("'{}'", p.replace('\'', "''")),
+        None => format!("\"{}\"", t.name.replace('"', "\"\"")),
+    };
+    let n = t.schema.cols.len();
+    let (plan, names) = match w {
+        WriteStmt::Create(q) => {
+            let rel = b.query(q)?;
+            let names = dedup_names(rel.names);
+            let out = rel.plan.output();
+            let mut exprs: Vec<(ColId, Expr)> = out.iter().map(|c| (*c, b.col_expr(*c))).collect();
+            let f = b.new_col("__sqlc_flag", Ty::non_null(Base::Bool));
+            exprs.push((f, Expr::lit(Lit::Bool(true), Ty::non_null(Base::Bool))));
+            let plan = Plan::Project {
+                input: Box::new(rel.plan),
+                exprs,
+            };
+            (plan, names)
+        }
+        WriteStmt::Empty => {
+            let mut cols: Vec<ColId> = t
+                .schema
+                .cols
+                .iter()
+                .map(|c| b.new_col(&c.name, c.ty))
+                .collect();
+            cols.push(b.new_col("__sqlc_flag", Ty::non_null(Base::Bool)));
+            (
+                Plan::Values { rows: vec![], cols },
+                t.schema.cols.iter().map(|c| c.name.clone()).collect(),
+            )
+        }
+        WriteStmt::Insert {
+            src,
+            columns,
+            by_name,
+        } => b.bind_insert(t, &target, *src, columns, *by_name)?,
+        WriteStmt::Update {
+            alias,
+            set,
+            from,
+            selection,
+        } => {
+            let mut sql = format!("SELECT *, {} AS __sqlc_p", pred(from, selection.is_some()));
+            for (k, _) in set.iter().enumerate() {
+                if from.is_empty() {
+                    sql += &format!(", (__sqlc_e{k}) AS __sqlc_e{k}");
+                } else {
+                    sql +=
+                        &format!(
+                        ", (SELECT __sqlc_e{k} FROM __sqlc_from WHERE {} LIMIT 1) AS __sqlc_e{k}",
+                        if selection.is_some() { "__sqlc_w" } else { "true" }
+                    );
+                }
+            }
+            sql += &format!(" FROM {target}{}", alias_sql(alias));
+            let mut exprs: Vec<(String, ast::Expr)> = set
+                .iter()
+                .enumerate()
+                .map(|(k, (_, e))| (format!("__sqlc_e{k}"), (*e).clone()))
+                .collect();
+            if let Some(s) = selection {
+                exprs.push(("__sqlc_w".into(), (*s).clone()));
+            }
+            let q = template(&sql, &exprs, from)?;
+            let rel = b.query(&q)?;
+            let out = rel.plan.output();
+            let p = b.col_expr(out[n]);
+            if !matches!(p.ty.base, Base::Bool | Base::Null) {
+                return Err(format!(
+                    "Binder Error: WHERE clause must be BOOLEAN, not {}",
+                    p.ty.base.sql_name()
+                ));
+            }
+            let mut ex = vec![];
+            for (i, c) in t.schema.cols.iter().enumerate() {
+                let old = b.col_expr(out[i]);
+                let e = match set.iter().position(|(j, _)| *j == i) {
+                    Some(k) => {
+                        let v = b.cast_to(out[n + 1 + k], c.ty.base)?;
+                        let ty = Ty::new(c.ty.base, v.ty.nullable || old.ty.nullable);
+                        Expr {
+                            kind: ExprKind::Case(vec![(p.clone(), v)], Some(Box::new(old))),
+                            ty,
+                        }
+                    }
+                    None => old,
+                };
+                ex.push((b.new_col(&c.name, e.ty), e));
+            }
+            let f = flag(p);
+            ex.push((b.new_col("__sqlc_flag", f.ty), f));
+            let plan = Plan::Project {
+                input: Box::new(rel.plan),
+                exprs: ex,
+            };
+            (plan, t.schema.cols.iter().map(|c| c.name.clone()).collect())
+        }
+        WriteStmt::Delete {
+            alias,
+            using,
+            selection,
+        } => {
+            let sql = format!(
+                "SELECT *, {} AS __sqlc_p FROM {target}{}",
+                pred(using, selection.is_some()),
+                alias_sql(alias)
+            );
+            let exprs: Vec<(String, ast::Expr)> = selection
+                .iter()
+                .map(|s| ("__sqlc_w".to_string(), (*s).clone()))
+                .collect();
+            let q = template(&sql, &exprs, using)?;
+            let rel = b.query(&q)?;
+            let out = rel.plan.output();
+            let p = b.col_expr(out[n]);
+            if !matches!(p.ty.base, Base::Bool | Base::Null) {
+                return Err(format!(
+                    "Binder Error: WHERE clause must be BOOLEAN, not {}",
+                    p.ty.base.sql_name()
+                ));
+            }
+            let mut ex: Vec<(ColId, Expr)> =
+                out[..n].iter().map(|c| (*c, b.col_expr(*c))).collect();
+            let f = flag(p);
+            ex.push((b.new_col("__sqlc_flag", f.ty), f));
+            let plan = Plan::Project {
+                input: Box::new(rel.plan),
+                exprs: ex,
+            };
+            (plan, t.schema.cols.iter().map(|c| c.name.clone()).collect())
+        }
+    };
+    // The written columns: NOT NULL constraints checked.
+    let out = plan.output();
+    let nullable: Vec<bool> = match w {
+        WriteStmt::Create(_) => vec![true; out.len() - 1],
+        _ => t.schema.cols.iter().map(|c| c.ty.nullable).collect(),
+    };
+    let mut ex = vec![];
+    for (i, c) in out.iter().enumerate() {
+        let mut e = b.col_expr(*c);
+        if i < nullable.len() && !nullable[i] && e.ty.nullable {
+            let msg = format!(
+                "Constraint Error: NOT NULL constraint failed: {}.{}",
+                t.name, names[i]
+            );
+            let ty = Ty::non_null(e.ty.base);
+            e = Expr {
+                kind: ExprKind::Call(
+                    Func::RtVar("not_null"),
+                    vec![e, Expr::lit(Lit::Text(msg), Ty::non_null(Base::Text))],
+                ),
+                ty,
+            };
+        }
+        let name = names.get(i).map_or("__sqlc_flag", |s| s.as_str());
+        ex.push((b.new_col(name, e.ty), e));
+    }
+    let mut names = names;
+    names.push("__sqlc_flag".into());
+    Ok(Program {
+        cols: b.cols,
+        sources: b.sources,
+        ctes: b.ctes.into_iter().map(|c| c.0).collect(),
+        root: Plan::Project {
+            input: Box::new(plan),
+            exprs: ex,
+        },
+        names,
+        write: Some(WriteOut {
+            skip_flagged: matches!(w, WriteStmt::Delete { .. }),
+            nullable,
+        }),
+    })
+}
+
+/// The predicate column of an UPDATE or DELETE: WHERE, or with FROM /
+/// USING whether a row of those matches.
+fn pred(from: &[TableWithJoins], filter: bool) -> String {
+    let w = if filter { "__sqlc_w" } else { "true" };
+    if from.is_empty() {
+        format!("({w})")
+    } else {
+        format!("EXISTS (SELECT 1 FROM __sqlc_from WHERE {w})")
+    }
+}
+
+fn alias_sql(alias: &Option<String>) -> String {
+    alias.as_ref().map_or(String::new(), |a| {
+        format!(" AS \"{}\"", a.replace('"', "\"\""))
+    })
+}
+
+/// `CASE WHEN p THEN true ELSE false END`: whether a row is affected.
+fn flag(p: Expr) -> Expr {
+    let ty = Ty::non_null(Base::Bool);
+    Expr {
+        kind: ExprKind::Case(
+            vec![(p, Expr::lit(Lit::Bool(true), ty))],
+            Some(Box::new(Expr::lit(Lit::Bool(false), ty))),
+        ),
+        ty,
+    }
+}
+
+/// Parses `sql` and puts the given expressions in place of identifiers of
+/// their names, and `from` in place of `FROM __sqlc_from`.
+fn template(sql: &str, exprs: &[(String, ast::Expr)], from: &[TableWithJoins]) -> R<Box<Query>> {
+    use sqlparser::ast::{VisitMut, VisitorMut};
+    use std::ops::ControlFlow;
+    let stmts = sqlparser::parser::Parser::parse_sql(&crate::dialect::SqlcDialect, sql)
+        .map_err(|e| format!("internal: {e}: {sql}"))?;
+    let Some(ast::Statement::Query(mut q)) = stmts.into_iter().next() else {
+        return Err(format!("internal: not a query: {sql}"));
+    };
+    struct Splice<'a> {
+        exprs: &'a [(String, ast::Expr)],
+        from: &'a [TableWithJoins],
+    }
+    impl VisitorMut for Splice<'_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+            if let SetExpr::Select(s) = q.body.as_mut() {
+                let named = |t: &TableWithJoins| matches!(&t.relation, TableFactor::Table { name, .. } if name.to_string() == "__sqlc_from");
+                if s.from.len() == 1 && named(&s.from[0]) {
+                    s.from = self.from.to_vec();
+                }
+            }
+            ControlFlow::Continue(())
+        }
+        fn post_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<()> {
+            if let ast::Expr::Identifier(i) = e {
+                if let Some((_, x)) = self.exprs.iter().find(|(n, _)| *n == i.value) {
+                    *e = x.clone();
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = q.visit(&mut Splice { exprs, from });
+    crate::dialect::rewrite_json_aggs(&mut q);
+    Ok(q)
+}
+
+impl Binder<'_> {
+    /// Column `c` cast to `base`, as an INSERT or UPDATE stores it.
+    fn cast_to(&mut self, c: ColId, base: Base) -> R<Expr> {
+        let e = self.col_expr(c);
+        if self.untyped.contains(&c) || e.ty.base == Base::Null {
+            return Ok(Expr::lit(Lit::Null, Ty::new(base, true)));
+        }
+        if e.ty.base == base {
+            return Ok(e);
+        }
+        fns::check_cast(e.ty.base, base)?;
+        Ok(fns::cast(e, base))
+    }
+
+    /// INSERT: the old rows, then the new ones (cast to the table's types;
+    /// missing columns get their DEFAULT or NULL).
+    fn bind_insert(
+        &mut self,
+        t: &TableInfo,
+        target: &str,
+        src: Option<&Query>,
+        columns: &[String],
+        by_name: bool,
+    ) -> R<(Plan, Vec<String>)> {
+        let n = t.schema.cols.len();
+        let names: Vec<String> = t.schema.cols.iter().map(|c| c.name.clone()).collect();
+        let find = |c: &str| {
+            names
+                .iter()
+                .position(|m| m.eq_ignore_ascii_case(c))
+                .ok_or_else(|| {
+                    format!(
+                        "Binder Error: Table \"{}\" does not have a column with name \"{c}\"",
+                        t.name
+                    )
+                })
+        };
+        let old = template(&format!("SELECT * FROM {target}"), &[], &[])?;
+        let old = self.query(&old)?;
+        let new = match src {
+            Some(q) => self.query(q)?,
+            None => self.query(&*template("SELECT 1 AS __sqlc_one", &[], &[])?)?,
+        };
+        let new_out = new.plan.output();
+        // Per table column: the new rows' column, if any.
+        let mut from: Vec<Option<usize>> = vec![None; n];
+        if src.is_none() {
+        } else if by_name {
+            for (j, c) in new.names.iter().enumerate() {
+                from[find(c)?] = Some(j);
+            }
+        } else if !columns.is_empty() {
+            if columns.len() != new_out.len() {
+                return Err(format!(
+                    "Binder Error: Column name/value mismatch for insert on {}: expected {} columns but {} values were supplied",
+                    t.name,
+                    columns.len(),
+                    new_out.len()
+                ));
+            }
+            for (j, c) in columns.iter().enumerate() {
+                let i = find(c)?;
+                if from[i].is_some() {
+                    return Err(format!(
+                        "Binder Error: Duplicate column name \"{c}\" in INSERT"
+                    ));
+                }
+                from[i] = Some(j);
+            }
+        } else {
+            if new_out.len() != n {
+                return Err(format!(
+                    "Binder Error: table \"{}\" has {n} columns but {} values were supplied",
+                    t.name,
+                    new_out.len()
+                ));
+            }
+            from = (0..n).map(Some).collect();
+        }
+        let old_out = old.plan.output();
+        let mut old_ex: Vec<(ColId, Expr)> = vec![];
+        let mut new_ex: Vec<(ColId, Expr)> = vec![];
+        let mut cols = vec![];
+        for (i, c) in t.schema.cols.iter().enumerate() {
+            let o = self.cast_to(old_out[i], c.ty.base)?;
+            let v = match from[i] {
+                Some(j) => self.cast_to(new_out[j], c.ty.base)?,
+                None => match t.defaults.get(i).cloned().flatten() {
+                    Some(d) => {
+                        let scope = Scope::default();
+                        let cx = Cx {
+                            scope: &scope,
+                            agg: AggMode::Forbidden("DEFAULT"),
+                            aliases: &[],
+                        };
+                        let e = self.expr(&d, cx)?;
+                        if e.ty.base == c.ty.base || e.ty.base == Base::Null {
+                            fns::cast(e, c.ty.base)
+                        } else {
+                            fns::check_cast(e.ty.base, c.ty.base)?;
+                            fns::cast(e, c.ty.base)
+                        }
+                    }
+                    None => Expr::lit(Lit::Null, Ty::new(c.ty.base, true)),
+                },
+            };
+            let ty = Ty::new(c.ty.base, o.ty.nullable || v.ty.nullable);
+            old_ex.push((self.new_col(&c.name, o.ty), o));
+            new_ex.push((self.new_col(&c.name, v.ty), v));
+            cols.push(self.new_col(&c.name, ty));
+        }
+        let bt = Ty::non_null(Base::Bool);
+        old_ex.push((
+            self.new_col("__sqlc_flag", bt),
+            Expr::lit(Lit::Bool(false), bt),
+        ));
+        new_ex.push((
+            self.new_col("__sqlc_flag", bt),
+            Expr::lit(Lit::Bool(true), bt),
+        ));
+        cols.push(self.new_col("__sqlc_flag", bt));
+        let plan = Plan::Union {
+            inputs: vec![
+                Plan::Project {
+                    input: Box::new(old.plan),
+                    exprs: old_ex,
+                },
+                Plan::Project {
+                    input: Box::new(new.plan),
+                    exprs: new_ex,
+                },
+            ],
+            cols,
+        };
+        Ok((plan, names))
     }
 }

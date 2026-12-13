@@ -3,7 +3,7 @@
 //! The runtime (`runtime/sqlc_runtime.hpp`) implements the same formats.
 //!
 //! DATE is days since 1970-01-01, TIMESTAMP microseconds since then,
-//! INTERVAL (months, days, microseconds), as in DuckDB.
+//! INTERVAL (months, days, microseconds).
 
 pub const MICROS_PER_DAY: i64 = 86_400_000_000;
 
@@ -78,7 +78,7 @@ pub fn parse_timestamp(s: &str) -> Option<i64> {
                 {
                     return None;
                 }
-                // Digits past microseconds are truncated (DuckDB).
+                // Digits past microseconds are truncated.
                 let frac = &frac[..frac.len().min(6)];
                 let f = if frac.is_empty() {
                     0
@@ -198,8 +198,8 @@ fn parse_decimal_micros(s: &str) -> Option<i64> {
     Some(num(a)? * 1_000_000 + f)
 }
 
-/// A DECIMAL literal / text: (unscaled value, width, scale). DuckDB gives
-/// `1.50` the type DECIMAL(3,2): width = integer digits + scale.
+/// A DECIMAL literal / text: (unscaled value, width, scale). `1.50` has
+/// the type DECIMAL(3,2): width = integer digits + scale.
 pub fn parse_decimal(s: &str) -> Option<(i128, u8, u8)> {
     let s = s.trim();
     let (neg, s) = match s.strip_prefix('-') {
@@ -306,4 +306,179 @@ pub fn is_timestamptz(s: &str) -> bool {
         _ => false,
     };
     ok && parse_timestamp(s[..sg].trim()).is_some()
+}
+
+/// Whether `s` reads with a strptime format `f` (as the runtime's
+/// `strptime_parse` reads it; `%Y` has at most four digits, as in
+/// format detection). Specifiers: `%Y %y %m %d %e %H %I %M %S %f %g %n
+/// %p %z %b %h %B %j %%`; others never match.
+pub fn strptime_matches(s: &str, f: &str) -> bool {
+    let s = s.as_bytes();
+    let f = f.as_bytes();
+    let mut p = 0;
+    let (mut y, mut mo, mut d, mut yday) = (1900i64, 1i64, 1i64, -1i64);
+    let space = |c: u8| matches!(c, b' ' | b'\t' | b'\n' | b'\r');
+    // Up to `width` digits (after optional spaces), at least one.
+    let number = |p: &mut usize, width: usize| -> Option<(i64, usize)> {
+        while *p < s.len() && space(s[*p]) {
+            *p += 1;
+        }
+        let start = *p;
+        let mut v = 0i64;
+        while *p < s.len() && *p - start < width && s[*p].is_ascii_digit() {
+            v = v * 10 + i64::from(s[*p] - b'0');
+            *p += 1;
+        }
+        (*p > start).then_some((v, *p - start))
+    };
+    const MONTHS: [&str; 12] = [
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ];
+    let mut i = 0;
+    while i < f.len() {
+        if f[i] != b'%' || i + 1 == f.len() {
+            if p >= s.len() || s[p] != f[i] {
+                return false;
+            }
+            p += 1;
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let mut k = f[i];
+        if k == b'-' && i + 1 < f.len() {
+            i += 1;
+            k = f[i];
+        }
+        i += 1;
+        let ok = match k {
+            b'Y' => number(&mut p, 4).map(|(v, _)| y = v).is_some(),
+            b'y' => number(&mut p, 2)
+                .map(|(v, _)| y = if v < 69 { 2000 + v } else { 1900 + v })
+                .is_some(),
+            b'm' => number(&mut p, 2).is_some_and(|(v, _)| {
+                mo = v;
+                (1..=12).contains(&v)
+            }),
+            b'd' | b'e' => number(&mut p, 2).is_some_and(|(v, _)| {
+                d = v;
+                (1..=31).contains(&v)
+            }),
+            b'j' => number(&mut p, 3).is_some_and(|(v, _)| {
+                yday = v;
+                (1..=366).contains(&v)
+            }),
+            b'H' => number(&mut p, 2).is_some_and(|(v, _)| v <= 23),
+            b'I' => number(&mut p, 2).is_some_and(|(v, _)| (1..=12).contains(&v)),
+            b'M' | b'S' => number(&mut p, 2).is_some_and(|(v, _)| v <= 59),
+            b'f' => number(&mut p, 6).is_some(),
+            b'g' => number(&mut p, 3).is_some(),
+            b'n' => number(&mut p, 9).is_some(),
+            b'p' => {
+                let ok = s.len() - p.min(s.len()) >= 2
+                    && (s[p..p + 2].eq_ignore_ascii_case(b"AM")
+                        || s[p..p + 2].eq_ignore_ascii_case(b"PM"));
+                p += 2;
+                ok
+            }
+            b'b' | b'h' | b'B' => {
+                let rest = String::from_utf8_lossy(&s[p.min(s.len())..]).to_ascii_lowercase();
+                let found = (0..2).find_map(|full| {
+                    MONTHS.iter().enumerate().find_map(|(m, n)| {
+                        let n = if full == 0 { *n } else { &n[..3] };
+                        rest.starts_with(n).then_some((m, n.len()))
+                    })
+                });
+                match found {
+                    Some((m, len)) => {
+                        mo = m as i64 + 1;
+                        p += len;
+                        true
+                    }
+                    None => false,
+                }
+            }
+            b'z' => {
+                // Z, or ±HH[[:]MM].
+                if p < s.len() && s[p] == b'Z' {
+                    p += 1;
+                    true
+                } else if p < s.len() && (s[p] == b'+' || s[p] == b'-') {
+                    p += 1;
+                    let digits = |p: &mut usize, n: usize| {
+                        let ok = *p + n <= s.len() && s[*p..*p + n].iter().all(u8::is_ascii_digit);
+                        if ok {
+                            *p += n;
+                        }
+                        ok
+                    };
+                    if !digits(&mut p, 2) {
+                        false
+                    } else if p < s.len() && s[p] == b':' {
+                        p += 1;
+                        digits(&mut p, 2)
+                    } else {
+                        digits(&mut p, 2); // minutes are optional
+                        true
+                    }
+                } else {
+                    false
+                }
+            }
+            b'%' => {
+                let ok = p < s.len() && s[p] == b'%';
+                p += 1;
+                ok
+            }
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    while p < s.len() && space(s[p]) {
+        p += 1;
+    }
+    if p != s.len() {
+        return false;
+    }
+    if yday > 0 {
+        return yday <= if is_leap(y) { 366 } else { 365 };
+    }
+    d <= days_in_month(y, mo)
+}
+
+#[cfg(test)]
+mod strptime_tests {
+    use super::strptime_matches as m;
+
+    #[test]
+    fn formats() {
+        assert!(m("13-02-2024", "%d-%m-%Y"));
+        assert!(!m("13-02-2024", "%m-%d-%Y"));
+        assert!(m(" 2024-1-2 ", "%Y-%m-%d"));
+        assert!(!m("10000-01-01", "%Y-%m-%d"));
+        assert!(!m("30-02-2024", "%d-%m-%Y"));
+        assert!(m("29-02-2024", "%d-%m-%Y"));
+        assert!(m("01-02-2024 10:00:00 pm", "%m-%d-%Y %I:%M:%S %p"));
+        assert!(!m("13-02-2024 10:00:00 AM", "%m-%d-%Y %I:%M:%S %p"));
+        assert!(m("2024-01-02 10:00:00.5", "%Y-%m-%d %H:%M:%S.%f"));
+        assert!(!m("2024-01-02 10:00:00.123456789", "%Y-%m-%d %H:%M:%S.%f"));
+        assert!(!m("2024-01-02 24:00:00", "%Y-%m-%d %H:%M:%S"));
+        assert!(m("2024-01-02T10:00:00+02:00", "%Y-%m-%dT%H:%M:%S%z"));
+        assert!(m("2024-01-02 10:00:00 +0200", "%Y-%m-%d %H:%M:%S %z"));
+        assert!(m("Jan 5, 2024", "%b %d, %Y"));
+        assert!(m("5/1/2024", "%d/%m/%Y"));
+    }
 }

@@ -3,16 +3,24 @@ mod codegen;
 mod collate;
 mod compiler;
 mod dialect;
+mod dml;
 mod driver;
+mod duckdb;
 mod functions;
 mod ir;
+mod json;
 mod minire;
+mod mysql;
+mod nested;
 mod optimizer;
 mod parquet;
+mod postgres;
 mod project;
 mod source;
+mod sqlite;
 mod temporal;
 mod types;
+mod xlsx;
 
 use driver::Options;
 use project::Project;
@@ -20,21 +28,21 @@ use std::path::PathBuf;
 use std::process;
 
 const USAGE: &str = "\
-sqlc - compile SQL models into small, single-purpose native binaries
+sqlc - compile SQL queries into small, single-purpose native binaries
 
 USAGE:
-    sqlc <COMMAND> [OPTIONS] [MODEL...]
+    sqlc <COMMAND> [OPTIONS] [QUERY...]
 
 COMMANDS:
-    run      Build (if needed) and execute models in dependency order
-    build    Compile models into native binaries without running them
+    run      Build (if needed) and run queries in dependency order
+    build    Compile queries into native binaries without running them
     graph    Show the dependency graph, execution order and output schemas
-    explain  Print the optimized logical plan of one model
-    emit     Print the generated C++ program of one model
+    explain  Print the optimized logical plan of one query
+    emit     Print the generated C++ program of one query
     clean    Remove the target directory
 
-    MODEL selects models by name (or path to the .sql file); their upstream
-    dependencies are always included. Without MODEL, all models are selected.
+    QUERY selects queries by name (or path to the .sql file); their upstream
+    dependencies are always included. Without QUERY, all queries are selected.
 
 OPTIONS:
     -p, --project <DIR>   Project root (default: current directory)
@@ -85,7 +93,7 @@ fn parse_args() -> Result<Cli, String> {
         }
     }
     let command = command.ok_or("missing command")?;
-    // Accept paths to model files as well as model names.
+    // Accept paths to query files as well as query names.
     let models = models
         .into_iter()
         .map(|m| {
@@ -134,7 +142,7 @@ fn run(cli: &Cli) -> Result<(), String> {
     let project = Project::load(&cli.project)?;
     if project.models.is_empty() {
         return Err(format!(
-            "no models found in {} (expected models/*.sql or *.sql)",
+            "no queries found in {} (expected queries/*.sql or *.sql)",
             project.root.display()
         ));
     }
@@ -155,14 +163,19 @@ fn run(cli: &Cli) -> Result<(), String> {
             }
             report_failures(&failures);
             println!(
-                "Built {} model(s) in {:.1}s",
+                "Built {} quer{} in {:.1}s",
                 built.len(),
+                if built.len() == 1 { "y" } else { "ies" },
                 start.elapsed().as_secs_f64()
             );
             if failures.is_empty() {
                 Ok(())
             } else {
-                Err(format!("{} model(s) failed to build", failures.len()))
+                Err(format!(
+                    "{} quer{} failed to build",
+                    failures.len(),
+                    if failures.len() == 1 { "y" } else { "ies" }
+                ))
             }
         }
         "run" => driver::run(&project, &order, &cli.opts),
@@ -175,14 +188,28 @@ fn run(cli: &Cli) -> Result<(), String> {
                 if !deps.is_empty() {
                     println!("       depends on: {}", deps.join(", "));
                 }
-                println!("       schema: {}", g.schema.describe());
+                for t in project.tables.values().filter(|t| t.owner == g.name) {
+                    println!(
+                        "       writes: {} ({}, {})",
+                        t.name,
+                        t.path,
+                        if t.format == source::Format::Parquet {
+                            "Parquet"
+                        } else {
+                            "CSV"
+                        }
+                    );
+                }
+                if m.query.is_some() {
+                    println!("       schema: {}", g.schema.describe());
+                }
             }
             report_failures(&failures);
             Ok(())
         }
         "emit" | "explain" => {
             if cli.models.len() != 1 {
-                return Err(format!("{} needs exactly one model", cli.command));
+                return Err(format!("{} needs exactly one query", cli.command));
             }
             let (gens, failures) = driver::generate(&project, &order)?;
             let (name, _) = project::lookup(&project.models, &cli.models[0]).unwrap();

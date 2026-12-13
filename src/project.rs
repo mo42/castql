@@ -1,20 +1,26 @@
-//! Project discovery and the model dependency graph.
+//! Project discovery and the query dependency graph.
 //!
 //! Layout (dbt-like):
 //!
 //! ```text
 //! project/
-//!   models/**/*.sql   one SELECT per file; the file stem is the model name
+//!   queries/**/*.sql   one SELECT (or script) per file; the file stem is the query name
 //!   seeds/*.csv       static input tables (CSV or Parquet), referenced by
 //!   seeds/*.parquet   file stem
 //!   target/           build artifacts (generated C++, binaries, outputs)
 //! ```
 //!
-//! Without a `models/` directory, the `*.sql` files directly inside the
-//! project root are the models. A model references another model (or a seed)
+//! Without a `queries/` (or `models/`) directory, the `*.sql` files directly inside the
+//! project root are the queries. A query references another query (or a seed)
 //! simply by using its name as a table: `SELECT * FROM orders`. A quoted path
 //! such as `FROM 'data/raw.csv'` or `FROM 'data/events.parquet'` reads a file
 //! relative to the project root (see source.rs).
+//!
+//! A query may also be a script (see dml.rs): `CREATE TABLE`, `INSERT`,
+//! `UPDATE`, `DELETE`, `DROP TABLE` and `TRUNCATE` statements, run in order,
+//! optionally followed by the SELECT that is the query's result. A table is
+//! a file (`target/out/<name>.parquet`, or the file a quoted path names);
+//! one query writes it, and queries reading it run after that query.
 
 use sqlparser::ast::{self, ObjectName, Query, SetExpr, Statement, TableFactor, TableWithJoins};
 use sqlparser::parser::Parser;
@@ -23,8 +29,13 @@ use std::path::{Path, PathBuf};
 
 pub struct Model {
     pub path: PathBuf,
-    pub query: Box<Query>,
-    /// Names of the models this model reads from.
+    /// The query's result, if any (a script need not have one).
+    pub query: Option<Box<Query>>,
+    /// The statements writing tables, run before the query.
+    pub script: Vec<Statement>,
+    /// Databases attached by `ATTACH` statements before the query.
+    pub attach: Vec<crate::source::Attach>,
+    /// Names of the queries this query reads from.
     pub deps: BTreeSet<String>,
 }
 
@@ -33,6 +44,37 @@ pub struct Project {
     pub models: BTreeMap<String, Model>,
     /// Seed name -> path relative to the project root.
     pub seeds: BTreeMap<String, PathBuf>,
+    /// The tables scripts write, by key (`name_key` / `path_key`).
+    pub tables: BTreeMap<String, Table>,
+}
+
+/// A table a script writes.
+pub struct Table {
+    /// The query whose script writes it.
+    pub owner: String,
+    /// As first written in the SQL.
+    pub name: String,
+    /// The file, relative to the project root.
+    pub path: String,
+    pub format: crate::source::Format,
+}
+
+/// The key of table name `n` (names are case-insensitive).
+pub fn name_key(n: &str) -> String {
+    n.to_lowercase()
+}
+
+/// The key of a table given as a quoted file path.
+pub fn path_key(p: &str) -> String {
+    format!("'{}", p.strip_prefix("./").unwrap_or(p))
+}
+
+/// The key of a table reference.
+pub fn ref_key(r: &TableRef) -> String {
+    match r {
+        TableRef::Name(n) => name_key(n),
+        TableRef::Path(p) => path_key(p),
+    }
 }
 
 /// How a table name in a FROM clause is to be interpreted.
@@ -67,23 +109,88 @@ pub fn lookup<'a, V>(map: &'a BTreeMap<String, V>, name: &str) -> Option<(&'a St
         .or_else(|| map.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)))
 }
 
+#[cfg(test)]
 pub fn parse_model(sql: &str) -> Result<Box<Query>, String> {
+    parse_model_attach(sql).map(|m| m.query.unwrap())
+}
+
+/// A parsed query file.
+pub struct Parsed {
+    pub query: Option<Box<Query>>,
+    pub script: Vec<Statement>,
+    pub attach: Vec<crate::source::Attach>,
+}
+
+/// A query: `ATTACH` statements, then script statements (see dml.rs), then
+/// at most one SELECT query (at least one statement in all).
+pub fn parse_model_attach(sql: &str) -> Result<Parsed, String> {
     let sql = crate::dialect::rewrite_frame_exclude(sql);
     let mut stmts =
         Parser::parse_sql(&crate::dialect::SqlcDialect, &sql).map_err(|e| e.to_string())?;
-    if stmts.len() != 1 {
-        return Err(format!(
-            "a model must contain exactly one SELECT statement, found {}",
-            stmts.len()
-        ));
+    let mut attach: Vec<crate::source::Attach> = vec![];
+    while stmts.len() > 1 {
+        match stmts.remove(0) {
+            Statement::AttachDuckDBDatabase {
+                if_not_exists,
+                database_path,
+                database_alias,
+                attach_options,
+                ..
+            } => {
+                let ty = attach_options.iter().find_map(|o| match o {
+                    sqlparser::ast::AttachDuckDBDatabaseOption::Type(t) => Some(t.value.clone()),
+                    _ => None,
+                });
+                let a = crate::source::Attach::new(
+                    &database_path.value,
+                    database_alias.as_ref().map(|a| a.value.as_str()),
+                    ty.as_deref(),
+                )?;
+                if let Some(old) = attach
+                    .iter()
+                    .find(|o| o.alias.eq_ignore_ascii_case(&a.alias))
+                {
+                    if !if_not_exists || *old != a {
+                        return Err(format!(
+                            "Binder Error: Failed to attach database: database with name \"{}\" already exists",
+                            a.alias
+                        ));
+                    }
+                    continue;
+                }
+                attach.push(a);
+            }
+            other => {
+                stmts.insert(0, other);
+                break;
+            }
+        }
     }
-    match stmts.pop().unwrap() {
-        Statement::Query(q) => Ok(q),
-        other => Err(format!(
-            "a model must be a SELECT query, found: {}",
-            other.to_string().lines().next().unwrap_or("")
-        )),
+    if stmts.is_empty() {
+        return Err("a query file needs a SELECT query or a statement writing a table".into());
     }
+    let mut query = None;
+    if matches!(stmts.last(), Some(Statement::Query(_))) {
+        let Some(Statement::Query(mut q)) = stmts.pop() else {
+            unreachable!()
+        };
+        crate::dialect::rewrite_json_aggs(&mut q);
+        query = Some(q);
+    }
+    for s in &stmts {
+        if let Statement::AttachDuckDBDatabase { .. } = s {
+            return Err("ATTACH statements come first in a query file".into());
+        }
+        if let Statement::Query(_) = s {
+            return Err("a SELECT query must be the last statement of its file".into());
+        }
+        crate::dml::target(s)?;
+    }
+    Ok(Parsed {
+        query,
+        script: stmts,
+        attach,
+    })
 }
 
 fn list_files(
@@ -121,9 +228,13 @@ impl Project {
             .canonicalize()
             .map_err(|e| format!("{}: {}", root.display(), e))?;
         let mut sql_files = vec![];
-        let models_dir = root.join("models");
-        if models_dir.is_dir() {
-            list_files(&models_dir, "sql", true, &mut sql_files)?;
+        // `queries/` (or, in older projects, `models/`), else the root.
+        let dir = ["queries", "models"]
+            .iter()
+            .map(|d| root.join(d))
+            .find(|d| d.is_dir());
+        if let Some(dir) = dir {
+            list_files(&dir, "sql", true, &mut sql_files)?;
         } else {
             list_files(&root, "sql", false, &mut sql_files)?;
         }
@@ -154,7 +265,7 @@ impl Project {
         }
 
         let mut models = BTreeMap::new();
-        let mut parsed: Vec<(String, PathBuf, Box<Query>)> = vec![];
+        let mut parsed: Vec<(String, PathBuf, Parsed)> = vec![];
         for path in sql_files {
             let name = path.file_stem().unwrap().to_string_lossy().to_string();
             let rel = path.strip_prefix(&root).unwrap_or(&path).to_path_buf();
@@ -163,7 +274,7 @@ impl Project {
                 .find(|(n, _, _)| n.eq_ignore_ascii_case(&name))
             {
                 return Err(format!(
-                    "duplicate model name `{}`: {} and {}",
+                    "duplicate query name `{}`: {} and {}",
                     name,
                     other.display(),
                     rel.display()
@@ -171,33 +282,122 @@ impl Project {
             }
             let sql =
                 std::fs::read_to_string(&path).map_err(|e| format!("{}: {}", rel.display(), e))?;
-            let query = parse_model(&sql).map_err(|e| format!("{}: {}", rel.display(), e))?;
-            parsed.push((name, rel, query));
+            let m = parse_model_attach(&sql).map_err(|e| format!("{}: {}", rel.display(), e))?;
+            parsed.push((name, rel, m));
         }
         let names: BTreeMap<String, ()> = parsed.iter().map(|(n, _, _)| (n.clone(), ())).collect();
-        for (name, path, query) in parsed {
+        // The tables scripts write, and who writes them.
+        let mut tables: BTreeMap<String, Table> = BTreeMap::new();
+        for (name, path, m) in &parsed {
+            for s in &m.script {
+                let r = crate::dml::target(s)?;
+                let key = ref_key(&r);
+                if let Some(t) = tables.get(&key) {
+                    if &t.owner != name {
+                        return Err(format!(
+                            "{}: table `{}` is also written by query `{}`: one query file writes a table",
+                            path.display(),
+                            t.name,
+                            t.owner
+                        ));
+                    }
+                    continue;
+                }
+                let (tname, file, format) = match &r {
+                    TableRef::Name(n) => {
+                        if n.contains('.') {
+                            return Err(format!(
+                                "{}: cannot write `{n}`: tables are files (a name or a quoted path)",
+                                path.display()
+                            ));
+                        }
+                        if let Some((k, _)) = lookup(&names, n) {
+                            return Err(format!(
+                                "{}: table `{n}` has the name of query `{k}`",
+                                path.display()
+                            ));
+                        }
+                        if let Some((_, p)) = lookup(&seeds, n) {
+                            return Err(format!(
+                                "{}: table `{n}` has the name of seed {}; to change the file, write to '{}'",
+                                path.display(),
+                                p.display(),
+                                p.display()
+                            ));
+                        }
+                        (
+                            n.clone(),
+                            format!("{}/{n}.parquet", crate::driver::OUT_DIR),
+                            crate::source::Format::Parquet,
+                        )
+                    }
+                    TableRef::Path(p) => {
+                        let f = crate::dml::file_format(p)
+                            .map_err(|e| format!("{}: {e}", path.display()))?;
+                        (p.clone(), p.strip_prefix("./").unwrap_or(p).to_string(), f)
+                    }
+                };
+                tables.insert(
+                    key,
+                    Table {
+                        owner: name.clone(),
+                        name: tname,
+                        path: file,
+                        format,
+                    },
+                );
+            }
+        }
+        for (name, path, m) in parsed {
             let mut refs = BTreeSet::new();
-            collect_query(&query, &mut vec![], &mut refs);
-            let deps = refs
-                .iter()
-                .filter_map(|r| lookup(&names, r).map(|(k, _)| k.clone()))
-                .collect();
-            models.insert(name.clone(), Model { path, query, deps });
+            if let Some(q) = &m.query {
+                collect_query(q, &mut vec![], &mut refs);
+            }
+            for s in &m.script {
+                collect_stmt(s, &mut refs);
+            }
+            let mut deps = BTreeSet::new();
+            for r in &refs {
+                if let Some((k, _)) = lookup(&names, r) {
+                    deps.insert(k.clone());
+                }
+                let key = if r.starts_with('\'') {
+                    r.clone()
+                } else {
+                    name_key(r)
+                };
+                if let Some(t) = tables.get(&key) {
+                    if t.owner != name {
+                        deps.insert(t.owner.clone());
+                    }
+                }
+            }
+            models.insert(
+                name.clone(),
+                Model {
+                    path,
+                    query: m.query,
+                    script: m.script,
+                    attach: m.attach,
+                    deps,
+                },
+            );
         }
         Ok(Project {
             root,
             models,
             seeds,
+            tables,
         })
     }
 
-    /// Whether other models read this model's output, which is then written
+    /// Whether other queries read this query's output, which is then written
     /// as Parquet (fast to read back) rather than CSV.
     pub fn is_upstream(&self, name: &str) -> bool {
         self.models.values().any(|m| m.deps.contains(name))
     }
 
-    /// The file a model's output is written to, relative to the target
+    /// The file a query's output is written to, relative to the target
     /// output directory.
     pub fn output_file(&self, name: &str) -> String {
         if self.is_upstream(name) {
@@ -207,7 +407,7 @@ impl Project {
         }
     }
 
-    /// Returns the models to process in dependency order: the selected models
+    /// Returns the queries to process in dependency order: the selected queries
     /// (all if `select` is empty) plus everything they transitively depend on.
     /// Fails with the offending path if the dependency graph has a cycle.
     pub fn execution_order(&self, select: &[String]) -> Result<Vec<String>, String> {
@@ -224,7 +424,7 @@ impl Project {
         let mut stack = vec![];
         for s in select {
             let (name, _) =
-                lookup(&self.models, s).ok_or_else(|| format!("unknown model `{s}`"))?;
+                lookup(&self.models, s).ok_or_else(|| format!("unknown query `{s}`"))?;
             stack.push(name.as_str());
         }
         while let Some(n) = stack.pop() {
@@ -237,7 +437,7 @@ impl Project {
 }
 
 /// Topological sort (dependencies first) with cycle detection. Output order is
-/// deterministic: among independent models, alphabetical.
+/// deterministic: among independent queries, alphabetical.
 pub fn topo_sort(deps: &BTreeMap<&str, Vec<&str>>) -> Result<Vec<String>, String> {
     #[derive(Clone, Copy, PartialEq)]
     enum Mark {
@@ -281,8 +481,8 @@ pub fn topo_sort(deps: &BTreeMap<&str, Vec<&str>>) -> Result<Vec<String>, String
     Ok(out)
 }
 
-/// Groups an execution order into waves; all models of a wave only depend on
-/// models of earlier waves and can therefore run in parallel.
+/// Groups an execution order into waves; all queries of a wave only depend on
+/// queries of earlier waves and can therefore run in parallel.
 pub fn waves(order: &[String], project: &Project) -> Vec<Vec<String>> {
     let mut level: HashMap<&str, usize> = HashMap::new();
     let mut out: Vec<Vec<String>> = vec![];
@@ -301,6 +501,44 @@ pub fn waves(order: &[String], project: &Project) -> Vec<Vec<String>> {
         out[l].push(n.clone());
     }
     out
+}
+
+/// Collects the tables a script statement reads (see `collect_query`).
+fn collect_stmt(s: &Statement, out: &mut BTreeSet<String>) {
+    match s {
+        Statement::CreateTable(c) => {
+            if let Some(q) = &c.query {
+                collect_query(q, &mut vec![], out);
+            }
+            for col in &c.columns {
+                collect_exprs(col, &mut vec![], out);
+            }
+        }
+        Statement::Insert(i) => {
+            if let Some(q) = &i.source {
+                collect_query(q, &mut vec![], out);
+            }
+        }
+        Statement::Update(u) => {
+            if let Some(
+                ast::UpdateTableFromKind::BeforeSet(f) | ast::UpdateTableFromKind::AfterSet(f),
+            ) = &u.from
+            {
+                for t in f {
+                    collect_twj(t, &mut vec![], out);
+                }
+            }
+            collect_exprs(&u.assignments, &mut vec![], out);
+            collect_exprs(&u.selection, &mut vec![], out);
+        }
+        Statement::Delete(d) => {
+            for t in d.using.iter().flatten() {
+                collect_twj(t, &mut vec![], out);
+            }
+            collect_exprs(&d.selection, &mut vec![], out);
+        }
+        _ => {}
+    }
 }
 
 /// Collects all table names referenced by a query that are not CTE names.
@@ -342,7 +580,16 @@ fn collect_set_expr(body: &SetExpr, ctes: &mut Vec<String>, out: &mut BTreeSet<S
 /// Queries nested deeper are reached through `collect_query`, which keeps
 /// CTE scoping intact.
 fn collect_expr_subqueries(s: &ast::Select, ctes: &mut Vec<String>, out: &mut BTreeSet<String>) {
-    use sqlparser::ast::{Visit, Visitor};
+    collect_exprs(s, ctes, out)
+}
+
+/// Subqueries in the expressions of an AST node (not inside its queries).
+fn collect_exprs<T: sqlparser::ast::Visit>(
+    s: &T,
+    ctes: &mut Vec<String>,
+    out: &mut BTreeSet<String>,
+) {
+    use sqlparser::ast::Visitor;
     use std::ops::ControlFlow;
     struct V<'a> {
         depth: usize,
@@ -391,13 +638,18 @@ fn collect_twj(twj: &TableWithJoins, ctes: &mut Vec<String>, out: &mut BTreeSet<
 
 fn collect_factor(f: &TableFactor, ctes: &mut Vec<String>, out: &mut BTreeSet<String>) {
     match f {
-        TableFactor::Table { name, .. } => {
-            if let TableRef::Name(n) = table_ref(name) {
+        TableFactor::Table { name, args, .. } => match table_ref(name) {
+            TableRef::Name(n) => {
                 if !ctes.iter().any(|c| c.eq_ignore_ascii_case(&n)) {
                     out.insert(n);
                 }
             }
-        }
+            // A file a script writes.
+            TableRef::Path(p) if args.is_none() => {
+                out.insert(path_key(&p));
+            }
+            TableRef::Path(_) => {}
+        },
         TableFactor::Derived { subquery, .. } => collect_query(subquery, ctes, out),
         TableFactor::NestedJoin {
             table_with_joins, ..
@@ -446,7 +698,7 @@ mod tests {
         collect_query(&q, &mut vec![], &mut refs);
         assert_eq!(
             refs.into_iter().collect::<Vec<_>>(),
-            vec!["customers", "orders2", "raw_orders", "vip"]
+            vec!["'x.csv", "customers", "orders2", "raw_orders", "vip"]
         );
     }
 }

@@ -176,6 +176,19 @@ impl Binder<'_> {
                     ds,
                 )
             }
+            Plan::Unnest { input, cols, lists } => {
+                let (i, ds) = self.dep(*input, fv)?;
+                let m = self.outer_map(fv, &ds);
+                let lists = lists.into_iter().map(|e| subst(e, &m)).collect();
+                (
+                    Plan::Unnest {
+                        input: Box::new(i),
+                        cols,
+                        lists,
+                    },
+                    ds,
+                )
+            }
             Plan::Aggregate { input, keys, aggs } => self.dep_aggregate(*input, keys, aggs, fv)?,
             Plan::Sort { input, keys } => {
                 let (i, ds) = self.dep(*input, fv)?;
@@ -490,9 +503,7 @@ impl Binder<'_> {
         let (keep_left, other_reads) = match kind {
             JoinKind::Inner => (lr || !rr, if lr { rr } else { false }),
             JoinKind::Right => (false, lr),
-            JoinKind::Full => {
-                return Err("this correlated subquery is not supported yet (FULL JOIN)".into())
-            }
+            JoinKind::Full => return self.dep_full_join(left, right, on, remap, fv),
             _ => (true, rr),
         };
         let (left, right, ds, other) = if keep_left {
@@ -539,6 +550,77 @@ impl Binder<'_> {
                 right: Box::new(right),
                 on: conjunction(conds),
                 remap,
+            },
+            ds,
+        ))
+    }
+
+    /// A FULL JOIN under the domain: both sides carry it, pairs must agree on
+    /// it, and a row of one side alone takes that side's domain values.
+    fn dep_full_join(
+        &mut self,
+        left: Plan,
+        right: Plan,
+        on: Option<Expr>,
+        mut remap: Vec<(ColId, ColId)>,
+        fv: &[ColId],
+    ) -> R<Dep> {
+        let (l, dl) = self.dep(left, fv)?;
+        let (r, dr) = self.dep(right, fv)?;
+        let m = self.outer_map(fv, &dl);
+        let mut conds = vec![];
+        if let Some(on) = on {
+            conds.push(subst(on, &m));
+        }
+        conds.extend(self.domain_eq(
+            &dr,
+            &dl.iter().map(|d| self.col_expr(*d)).collect::<Vec<_>>(),
+        )?);
+        let mut ext = |b: &mut Self, ds: &[ColId]| -> Vec<ColId> {
+            ds.iter()
+                .map(|c| {
+                    let info = b.cols[*c].clone();
+                    let n = b.new_col(&info.name, Ty::new(info.ty.base, true));
+                    remap.push((n, *c));
+                    n
+                })
+                .collect()
+        };
+        let (nl, nr) = (ext(self, &dl), ext(self, &dr));
+        let join = Plan::Join {
+            kind: JoinKind::Full,
+            left: Box::new(l),
+            right: Box::new(r),
+            on: conjunction(conds),
+            remap,
+        };
+        let mut exprs: Vec<(ColId, Expr)> = join
+            .output()
+            .into_iter()
+            .filter(|c| !nl.contains(c) && !nr.contains(c))
+            .map(|c| (c, self.col_expr(c)))
+            .collect();
+        let mut ds = vec![];
+        for (a, b) in nl.iter().zip(&nr) {
+            let x = fns::scalar("coalesce", vec![self.col_expr(*a), self.col_expr(*b)])?;
+            // Every row has one side at least: NULL only if the value is.
+            let ty = Ty::new(x.ty.base, self.cols[dl[ds.len()]].ty.nullable);
+            let x = if ty.nullable {
+                x
+            } else {
+                Expr {
+                    kind: ExprKind::Call(Func::Unwrap, vec![x]),
+                    ty,
+                }
+            };
+            let d = self.new_col("domain", ty);
+            exprs.push((d, x));
+            ds.push(d);
+        }
+        Ok((
+            Plan::Project {
+                input: Box::new(join),
+                exprs,
             },
             ds,
         ))
@@ -634,6 +716,11 @@ impl Binder<'_> {
                 input: go(self, input)?,
                 cols,
                 sets,
+            },
+            Plan::Unnest { input, cols, lists } => Plan::Unnest {
+                input: go(self, input)?,
+                cols,
+                lists,
             },
             Plan::Aggregate { input, keys, aggs } => Plan::Aggregate {
                 input: go(self, input)?,
@@ -790,6 +877,15 @@ impl Binder<'_> {
                     input,
                     cols: cols.iter().map(|c| def(self, map, *c)).collect(),
                     sets,
+                }
+            }
+            Plan::Unnest { input, cols, lists } => {
+                let input = Box::new(self.fresh(input, map));
+                let lists = lists.iter().map(|e| subst(e.clone(), map)).collect();
+                Plan::Unnest {
+                    input,
+                    cols: cols.iter().map(|c| def(self, map, *c)).collect(),
+                    lists,
                 }
             }
             Plan::Join {

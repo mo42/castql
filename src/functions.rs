@@ -51,7 +51,7 @@ fn dec_of(e: &Expr) -> Option<(u32, u32)> {
 }
 
 /// An integer literal takes the type of a narrower integer operand if its
-/// value fits (DuckDB: `tinyint_col + 1` is a TINYINT).
+/// value fits (`tinyint_col + 1` is a TINYINT).
 pub fn adapt_lit(mut e: Expr, other: &Expr) -> Expr {
     if let (ExprKind::Lit(Lit::Int(v)), Base::Int(w), Base::Int(o)) =
         (&e.kind, e.ty.base, other.ty.base)
@@ -89,7 +89,7 @@ fn adapt_all(es: &mut [&mut Expr]) {
     }
 }
 
-/// The name DuckDB's error messages use for an integer type.
+/// The name error messages use for an integer type.
 pub fn int_label(w: IntW) -> String {
     let bits = w.bits();
     if w.signed() {
@@ -100,10 +100,12 @@ pub fn int_label(w: IntW) -> String {
 }
 
 /// A string literal compared with a typed value is cast to that type at
-/// compile time (DuckDB: `date_col >= '2024-01-01'`, `id = '2'`).
+/// compile time (`date_col >= '2024-01-01'`, `id = '2'`).
 fn implicit_text(e: Expr, other: &Expr) -> R<Expr> {
     let target = other.ty.base;
     match (&e.kind, target) {
+        // Not constants in Rust: converted when the program runs.
+        (ExprKind::Lit(Lit::Text(_)), Base::Blob | Base::TimeTz) => Ok(cast(e, target)),
         (ExprKind::Lit(Lit::Text(t)), b) if !matches!(b, Base::Text | Base::Null) => {
             const_cast(&Lit::Text(t.clone()), Base::Text, b)
                 .map(|l| Expr::lit(l, Ty::non_null(b)))
@@ -119,8 +121,61 @@ fn implicit_text(e: Expr, other: &Expr) -> R<Expr> {
     }
 }
 
-pub fn binary(op: Func, mut l: Expr, mut r: Expr) -> R<Expr> {
+/// JSON and ENUMs used as VARCHAR (comparisons, `||`, LIKE, ...).
+fn json_as_text(mut x: Expr) -> Expr {
+    if x.ty.base == Base::Json {
+        x.ty.base = Base::Text;
+    }
+    if matches!(x.ty.base, Base::Enum(_)) {
+        return cast(x, Base::Text);
+    }
+    x
+}
+
+/// Arguments of functions that keep an ENUM as it is (others read it as
+/// VARCHAR).
+fn enum_kept(name: &str) -> bool {
+    matches!(
+        name,
+        "typeof"
+            | "coalesce"
+            | "ifnull"
+            | "nullif"
+            | "hash"
+            | "to_json"
+            | "list_value"
+            | "array_value"
+            | "struct_pack"
+            | "row"
+            | "greatest"
+            | "least"
+            | "list_pack"
+    ) || name.starts_with("enum_")
+}
+
+fn enum_as_text(args: Vec<Expr>) -> Vec<Expr> {
+    args.into_iter()
+        .map(|a| {
+            if matches!(a.ty.base, Base::Enum(_)) {
+                cast(a, Base::Text)
+            } else {
+                a
+            }
+        })
+        .collect()
+}
+
+pub fn binary(op: Func, l: Expr, r: Expr) -> R<Expr> {
     use Func::*;
+    // Values of one ENUM compare by position; otherwise as text.
+    if matches!(l.ty.base, Base::Enum(_))
+        && l.ty.base == r.ty.base
+        && matches!(op, Eq | Ne | Lt | Le | Gt | Ge)
+    {
+        let n = l.ty.nullable || r.ty.nullable;
+        return Ok(mk(op, vec![l, r], Ty::new(Base::Bool, n)));
+    }
+    let (mut l, mut r) = (json_as_text(l), json_as_text(r));
     if matches!(op, Eq | Ne | Lt | Le | Gt | Ge) {
         l = implicit_text(l, &r)?;
         r = implicit_text(r, &l)?;
@@ -145,6 +200,20 @@ pub fn binary(op: Func, mut l: Expr, mut r: Expr) -> R<Expr> {
     r = adapt_lit(r, &l);
     let nullable = l.ty.nullable || r.ty.nullable;
     let (lt, rt) = (l.ty.base, r.ty.base);
+    // BLOB || BLOB is bytes; with text, the BLOB is shown as text.
+    if op == Concat && (lt == Base::Blob || rt == Base::Blob) {
+        if lt == rt {
+            return Ok(mk(op, vec![l, r], Ty::new(Base::Blob, nullable)));
+        }
+        let text = |e: Expr| {
+            if e.ty.base == Base::Blob {
+                cast(e, Base::Text)
+            } else {
+                e
+            }
+        };
+        return binary(op, text(l), text(r));
+    }
     let base = match op {
         Add | Sub | Mul | IntDiv | Mod | Div if !l.ty.is_numeric() || !r.ty.is_numeric() => {
             return temporal_arith(op, l, r);
@@ -197,7 +266,7 @@ pub fn binary(op: Func, mut l: Expr, mut r: Expr) -> R<Expr> {
     Ok(mk(op, vec![l, r], Ty::new(base, nullable)))
 }
 
-/// DECIMAL arithmetic (DuckDB's rules): `+ -` align scales and add a digit,
+/// DECIMAL arithmetic: `+ -` align scales and add a digit,
 /// `*` adds widths and scales, `%` aligns scales, `/` and `//` are DOUBLE, and
 /// anything with a DOUBLE is DOUBLE.
 fn decimal_arith(op: Func, l: Expr, r: Expr) -> R<Expr> {
@@ -247,6 +316,8 @@ fn temporal_arith(op: Func, l: Expr, r: Expr) -> R<Expr> {
             res(Interval, cast(l, TimestampTz), cast(r, TimestampTz))
         }
         (Add | Sub, Time, Interval) | (Add, Interval, Time) => res(Time, l, r),
+        (Add | Sub, TimeTz, Interval) | (Add, Interval, TimeTz) => res(TimeTz, l, r),
+        (Add, Date, TimeTz) | (Add, TimeTz, Date) => res(TimestampTz, l, r),
         (Add, Date, Time) | (Add, Time, Date) => res(Timestamp, l, r),
         (Sub, Timestamp, Timestamp) | (Sub, Timestamp, Date) | (Sub, Date, Timestamp) => {
             res(Interval, cast(l, Timestamp), cast(r, Timestamp))
@@ -256,7 +327,7 @@ fn temporal_arith(op: Func, l: Expr, r: Expr) -> R<Expr> {
         (Div, Interval, Int(_)) => res(Interval, l, r),
         _ if [lt, rt]
             .iter()
-            .all(|b| !matches!(b, Date | Timestamp | TimestampTz | Time | Interval)) =>
+            .all(|b| !matches!(b, Date | Timestamp | TimestampTz | Time | TimeTz | Interval)) =>
         {
             Err(type_err(
                 &format!("operator {} needs numeric operands", op_sym(op)),
@@ -295,7 +366,7 @@ pub fn const_cast(l: &Lit, from: Base, to: Base) -> Option<Lit> {
             _ => return None,
         },
         (Lit::Text(t), Text) => Lit::Text(t.clone()),
-        // A timestamp text casts to its date (DuckDB).
+        // A timestamp text casts to its date.
         (Lit::Text(t), Date) => Lit::Date(temporal::parse_date(t).or_else(|| {
             i32::try_from(temporal::parse_timestamp(t)?.div_euclid(temporal::MICROS_PER_DAY)).ok()
         })?),
@@ -414,13 +485,39 @@ pub fn distinct(l: Expr, r: Expr, negated: bool) -> R<Expr> {
     Ok(mk(f, args, Ty::non_null(Base::Bool)))
 }
 
-/// Fails for casts DuckDB does not implement (TIME is only convertible
+/// Fails for unsupported casts (TIME is only convertible
 /// from text and timestamps, and to text).
 pub fn check_cast(from: Base, to: Base) -> R<()> {
     use Base::*;
     let ok = match (from, to) {
         (a, b) if a == b => true,
-        (Null, _) | (_, Text) | (Text, _) => true,
+        (_, Json) | (Json, _) => true,
+        (List(_), List(_)) => {
+            return check_cast(from.elem().unwrap().base, to.elem().unwrap().base)
+        }
+        (Map(_), Map(_)) => {
+            let ((k1, v1), (k2, v2)) = (from.map_kv().unwrap(), to.map_kv().unwrap());
+            check_cast(k1.base, k2.base)?;
+            return check_cast(v1.base, v2.base);
+        }
+        (Struct(_), Struct(_)) => {
+            let (a, b) = (from.fields().unwrap(), to.fields().unwrap());
+            if a.len() != b.len() {
+                false
+            } else {
+                for ((_, x), (_, y)) in a.iter().zip(b) {
+                    check_cast(x.base, y.base)?;
+                }
+                true
+            }
+        }
+        (List(_) | Map(_) | Struct(_), Text) => true,
+        (Null, _) => true,
+        (_, List(_) | Map(_) | Struct(_)) | (List(_) | Map(_) | Struct(_), _) => false,
+        (_, Text) | (Text, _) | (Enum(_), Enum(_)) => true,
+        (Blob | Enum(_), _) | (_, Blob | Enum(_)) => false,
+        (Time, TimeTz) | (TimeTz, Time) | (Timestamp | TimestampTz, TimeTz) => true,
+        (TimeTz, _) | (_, TimeTz) => false,
         (Timestamp, Time) => true,
         (Time, _) | (_, Time) => false,
         (TimestampTz, Date | Timestamp) | (Date | Timestamp, TimestampTz) => true,
@@ -438,7 +535,7 @@ pub fn check_cast(from: Base, to: Base) -> R<()> {
     }
 }
 
-pub fn cast(x: Expr, base: Base) -> Expr {
+pub fn cast(mut x: Expr, base: Base) -> Expr {
     if x.ty.base == Base::Null {
         return Expr::lit(Lit::Null, Ty::new(base, true));
     }
@@ -446,6 +543,31 @@ pub fn cast(x: Expr, base: Base) -> Expr {
         return x;
     }
     let ty = Ty::new(base, x.ty.nullable);
+    // JSON is text: VARCHAR to JSON validates it, other values are written
+    // as JSON, and JSON is read into other types.
+    if base == Base::Json {
+        if x.ty.base == Base::Text {
+            return mk(Func::Rt("json_check"), vec![x], ty);
+        }
+        let nodes = Expr::lit(Lit::Text(x.ty.base.json_nodes()), Ty::non_null(Base::Text));
+        return mk(Func::RtVar("to_json"), vec![x, nodes], ty);
+    }
+    if x.ty.base == Base::Json {
+        if base == Base::Text {
+            x.ty.base = Base::Text;
+            return x;
+        }
+        let nodes = Expr::lit(Lit::Text(base.json_nodes()), Ty::non_null(Base::Text));
+        return mk(Func::RtVar("from_json"), vec![x, nodes], ty);
+    }
+    // BLOB is bytes in a string: VARCHAR is read with \xHH escapes, and
+    // BLOB shown with them.
+    if base == Base::Blob && x.ty.base == Base::Text {
+        return mk(Func::Rt("blob_parse"), vec![x], ty);
+    }
+    if x.ty.base == Base::Blob && base == Base::Text {
+        return mk(Func::Rt("blob_text"), vec![x], ty);
+    }
     if let ExprKind::Lit(l) = &x.kind {
         if let Some(l) = const_cast(l, x.ty.base, base) {
             return Expr::lit(l, Ty::non_null(base));
@@ -459,6 +581,9 @@ pub fn try_cast(x: Expr, base: Base) -> Expr {
     if x.ty.base == Base::Null || x.ty.base == base || base == Base::Text {
         return cast(x, base);
     }
+    if base == Base::Blob && x.ty.base == Base::Text {
+        return mk(Func::Rt("try_blob_parse"), vec![x], Ty::new(base, true));
+    }
     if let ExprKind::Lit(l) = &x.kind {
         if let Some(l) = const_cast(l, x.ty.base, base) {
             return Expr::lit(l, Ty::non_null(base));
@@ -467,8 +592,9 @@ pub fn try_cast(x: Expr, base: Base) -> Expr {
     mk(Func::TryCast(base), vec![x], Ty::new(base, true))
 }
 
-pub fn like(x: Expr, mut p: Expr, ci: bool, negated: bool) -> R<Expr> {
-    let mut x = x;
+pub fn like(x: Expr, p: Expr, ci: bool, negated: bool) -> R<Expr> {
+    let mut x = json_as_text(x);
+    let mut p = json_as_text(p);
     fill_null(&mut x, Base::Text);
     fill_null(&mut p, Base::Text);
     if x.ty.base != Base::Text || p.ty.base != Base::Text {
@@ -515,15 +641,131 @@ pub fn case(whens: Vec<(Expr, Expr)>, els: Option<Expr>) -> R<Expr> {
     })
 }
 
+/// enum_code, enum_first, enum_last, enum_range, enum_range_boundary.
+fn enum_scalar(name: &str, args: &[Expr]) -> R<Option<Expr>> {
+    if !name.starts_with("enum_") {
+        return Ok(None);
+    }
+    let vals = |i: usize| -> R<&'static [String]> {
+        args.get(i)
+            .and_then(|a| a.ty.base.enum_values())
+            .ok_or_else(|| format!("{name}() needs an ENUM argument"))
+    };
+    let text = |s: &str| Expr::lit(Lit::Text(s.to_string()), Ty::non_null(Base::Text));
+    let list = |v: &[String]| crate::nested::list_value(v.iter().map(|s| text(s)).collect());
+    Ok(Some(match name {
+        "enum_first" | "enum_last" => {
+            let v = vals(0)?;
+            let s = if name == "enum_first" {
+                v.first()
+            } else {
+                v.last()
+            };
+            text(s.map_or("", |s| s))
+        }
+        "enum_range" => list(vals(0)?)?,
+        "enum_code" => {
+            let v = vals(0)?;
+            let w = match v.len() {
+                ..=255 => IntW::U8,
+                ..=65535 => IntW::U16,
+                _ => IntW::U32,
+            };
+            let a = args[0].clone();
+            let n = a.ty.nullable;
+            mk(Func::Rt("enum_code"), vec![a], Ty::new(Base::Int(w), n))
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// Splits `a, b(c, d), e` at top-level commas.
+fn split_top(s: &str) -> Vec<&str> {
+    let (mut depth, mut start, mut out, mut q) = (0, 0, vec![], false);
+    let mut sq = false;
+    for (i, c) in s.char_indices() {
+        match c {
+            '\'' if !q => sq = !sq,
+            _ if sq => {}
+            '"' => q = !q,
+            '(' | '[' if !q => depth += 1,
+            ')' | ']' if !q => depth -= 1,
+            ',' if depth == 0 && !q => {
+                out.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(s[start..].trim());
+    out
+}
+
 /// Maps a SQL type name to a base type.
 pub fn type_base(name: &str) -> R<Base> {
+    let t = name.trim();
+    // LIST: `T[]`, `T[n]` (a fixed-size ARRAY, read as a list), `LIST(T)`.
+    if t.ends_with(']') {
+        if let Some(open) = t.rfind('[') {
+            let elem = type_base(&t[..open])?;
+            return Ok(Base::list(Ty::new(elem, true)));
+        }
+    }
+    let upper = t.to_uppercase();
+    let inner = |kw: &str| -> Option<&str> {
+        let rest = t.get(kw.len()..)?.trim_start();
+        (upper.starts_with(kw) && rest.starts_with('(') && rest.ends_with(')'))
+            .then(|| &rest[1..rest.len() - 1])
+    };
+    if let Some(i) = inner("ENUM") {
+        let mut vals = vec![];
+        for p in split_top(i) {
+            let v = p
+                .strip_prefix('\'')
+                .and_then(|p| p.strip_suffix('\''))
+                .ok_or_else(|| format!("unsupported type `{name}` (ENUM values are strings)"))?;
+            vals.push(v.replace("''", "'"));
+        }
+        return Ok(Base::enum_of(vals));
+    }
+    if let Some(i) = inner("LIST") {
+        return Ok(Base::list(Ty::new(type_base(i)?, true)));
+    }
+    if let Some(i) = inner("MAP") {
+        let p = split_top(i);
+        if p.len() != 2 {
+            return Err(format!("unsupported type `{name}`"));
+        }
+        return Ok(Base::map_of(
+            Ty::non_null(type_base(p[0])?),
+            Ty::new(type_base(p[1])?, true),
+        ));
+    }
+    if let Some(i) = inner("STRUCT") {
+        let mut fields = vec![];
+        for f in split_top(i) {
+            let (n, ty) = if let Some(rest) = f.strip_prefix('"') {
+                let end = rest
+                    .find('"')
+                    .ok_or_else(|| format!("unsupported type `{name}`"))?;
+                (rest[..end].to_string(), rest[end + 1..].trim())
+            } else {
+                let (n, ty) = f
+                    .split_once(char::is_whitespace)
+                    .ok_or_else(|| format!("unsupported type `{name}`"))?;
+                (n.to_string(), ty.trim())
+            };
+            fields.push((n, Ty::new(type_base(ty)?, true)));
+        }
+        return Ok(Base::struct_of(fields));
+    }
     let s = name.to_uppercase();
     let head = s.split(['(', ' ']).next().unwrap_or("");
     if s.starts_with("TIMESTAMP WITH TIME ZONE") || head == "TIMESTAMPTZ" {
         return Ok(Base::TimestampTz);
     }
     if s.starts_with("TIME WITH TIME ZONE") || head == "TIMETZ" {
-        return Err(format!("unsupported type `{name}`"));
+        return Ok(Base::TimeTz);
     }
     Ok(match head {
         "TINYINT" | "INT1" => Base::TINYINT,
@@ -539,6 +781,7 @@ pub fn type_base(name: &str) -> R<Base> {
         "DECIMAL" | "NUMERIC" | "DEC" => parse_decimal_type(&s)
             .ok_or_else(|| format!("unsupported type `{name}` (DECIMAL widths are 1 to 38)"))?,
         "DATE" => Base::Date,
+        "BLOB" | "BYTEA" | "BINARY" | "VARBINARY" => Base::Blob,
         "TIME" | "TIME WITHOUT TIME ZONE" => Base::Time,
         "TIMESTAMP" | "DATETIME" | "TIMESTAMP_US" => Base::Timestamp,
         "INTERVAL" => Base::Interval,
@@ -546,6 +789,7 @@ pub fn type_base(name: &str) -> R<Base> {
             Base::Text
         }
         "BOOL" | "BOOLEAN" | "LOGICAL" => Base::Bool,
+        "JSON" => Base::Json,
         _ => return Err(format!("unsupported type `{name}`")),
     })
 }
@@ -588,6 +832,7 @@ fn rt_agg_name(name: &str) -> Option<&'static str> {
         "entropy" => "entropy",
         "approx_count_distinct" => "approx_count_distinct",
         "bit_and" | "bit_or" | "bit_xor" => "bit",
+        "list" | "array_agg" => "list",
         _ => return None,
     })
 }
@@ -600,7 +845,7 @@ pub fn agg_order_matters(a: &AggCall) -> bool {
 pub fn agg_order_matters_kind(k: AggKind) -> bool {
     matches!(
         k,
-        AggKind::StringAgg | AggKind::Rt("first" | "last" | "any_value" | "string_agg")
+        AggKind::StringAgg | AggKind::Rt("first" | "last" | "any_value" | "string_agg" | "list")
     )
 }
 
@@ -751,6 +996,11 @@ fn rt_aggregate(name: &str, state: &'static str, mut args: Vec<Expr>, global: bo
             };
             Ty::new(args[0].ty.base, n)
         }
+        "list" => {
+            want(1, &args)?;
+            fill_null(&mut args[0], Base::INTEGER);
+            Ty::new(Base::list(args[0].ty), true)
+        }
         "approx_count_distinct" => {
             want(1, &args)?;
             fill_null(&mut args[0], Base::INTEGER);
@@ -790,6 +1040,21 @@ pub fn aggregate(
     distinct: bool,
     global: bool,
 ) -> R<AggCall> {
+    if rt_agg_name(name).is_some_and(|s| {
+        !matches!(
+            s,
+            "arg_max"
+                | "arg_min"
+                | "mode"
+                | "first"
+                | "last"
+                | "any_value"
+                | "list"
+                | "approx_count_distinct"
+        )
+    }) {
+        args = enum_as_text(args);
+    }
     if let Some(state) = rt_agg_name(name) {
         if star {
             return Err(format!("{name}(*) is not valid"));
@@ -797,6 +1062,28 @@ pub fn aggregate(
         let mut call = rt_aggregate(name, state, args, global)?;
         call.distinct = distinct;
         return Ok(call);
+    }
+    if !matches!(
+        name,
+        "min"
+            | "max"
+            | "count"
+            | "arg_max"
+            | "argmax"
+            | "max_by"
+            | "arg_min"
+            | "argmin"
+            | "min_by"
+            | "mode"
+            | "first"
+            | "arbitrary"
+            | "last"
+            | "any_value"
+            | "list"
+            | "array_agg"
+            | "approx_count_distinct"
+    ) {
+        args = enum_as_text(args);
     }
     let kind = match name {
         "count" if star || args.is_empty() => AggKind::CountStar,
@@ -908,7 +1195,39 @@ pub fn scalar(name: &str, args: Vec<Expr>) -> R<Expr> {
         mk(f, args, Ty::new(base, n))
     };
     let fill = |args: &mut Vec<Expr>, base: Base| args.iter_mut().for_each(|a| fill_null(a, base));
-    let mut args = match tstz_scalar(name, args)? {
+    let args = match tstz_scalar(name, args)? {
+        Ok(e) => return Ok(e),
+        Err(args) => args,
+    };
+    let args = match crate::json::scalar(name, args)? {
+        Ok(e) => return Ok(e),
+        Err(args) => args,
+    };
+    let args = if enum_kept(name) {
+        args
+    } else {
+        enum_as_text(args)
+    };
+    if let Some(e) = enum_scalar(name, &args)? {
+        return Ok(e);
+    }
+    if name == "typeof" && args.len() == 1 {
+        return Ok(Expr::lit(
+            Lit::Text(args[0].ty.base.sql_name()),
+            Ty::non_null(Base::Text),
+        ));
+    }
+    // Other functions read JSON as VARCHAR.
+    let args: Vec<Expr> = args
+        .into_iter()
+        .map(|mut a| {
+            if a.ty.base == Base::Json {
+                a.ty.base = Base::Text;
+            }
+            a
+        })
+        .collect();
+    let mut args = match crate::nested::scalar(name, args)? {
         Ok(e) => return Ok(e),
         Err(args) => args,
     };
@@ -1457,6 +1776,51 @@ pub fn scalar(name: &str, args: Vec<Expr>) -> R<Expr> {
             let args = sig(name, args, &[P::Text], 0)?;
             lifted(Func::Rt("strip_accents"), args, Base::Text)
         }
+        "md5" | "sha1" | "sha256" if args.first().is_some_and(|a| a.ty.base == Base::Blob) => {
+            let n = find(&["md5", "sha1", "sha256"], name).unwrap();
+            arity(1, 1, &args)?;
+            let n2 = args[0].ty.nullable;
+            mk(Func::Rt(n), args, Ty::new(Base::Text, n2))
+        }
+        "octet_length" => {
+            arity(1, 1, &args)?;
+            fill(&mut args, Base::Blob);
+            check(&args, &|_, t| t.base == Base::Blob, "a BLOB argument")?;
+            lifted(Func::Rt("octet_length"), args, Base::BIGINT)
+        }
+        "encode" => {
+            let args = sig(name, args, &[P::Text], 0)?;
+            lifted(Func::Rt("blob_encode"), args, Base::Blob)
+        }
+        "decode" => {
+            arity(1, 1, &args)?;
+            fill(&mut args, Base::Blob);
+            check(&args, &|_, t| t.base == Base::Blob, "a BLOB argument")?;
+            lifted(Func::Rt("blob_decode"), args, Base::Text)
+        }
+        "hex" | "to_hex"
+            if args
+                .first()
+                .is_some_and(|a| matches!(a.ty.base, Base::Blob | Base::Text | Base::Null)) =>
+        {
+            arity(1, 1, &args)?;
+            fill(&mut args, Base::Text);
+            lifted(Func::Rt("blob_hex"), args, Base::Text)
+        }
+        "unhex" | "from_hex" => {
+            let args = sig(name, args, &[P::Text], 0)?;
+            lifted(Func::Rt("unhex"), args, Base::Blob)
+        }
+        "to_base64" | "base64" => {
+            arity(1, 1, &args)?;
+            fill(&mut args, Base::Blob);
+            check(&args, &|_, t| t.base == Base::Blob, "a BLOB argument")?;
+            lifted(Func::Rt("to_base64"), args, Base::Text)
+        }
+        "from_base64" => {
+            let args = sig(name, args, &[P::Text], 0)?;
+            lifted(Func::Rt("from_base64"), args, Base::Blob)
+        }
         "reverse" | "md5" | "sha1" | "sha256" => {
             let n = find(&["reverse", "md5", "sha1", "sha256"], name).unwrap();
             let args = sig(name, args, &[P::Text], 0)?;
@@ -1624,13 +1988,13 @@ fn time_part(part: Part) -> bool {
 
 fn date_part(part: Part, mut x: Expr) -> R<Expr> {
     fill_null(&mut x, Base::Timestamp);
-    if x.ty.base == Base::Time && !time_part(part) {
+    if matches!(x.ty.base, Base::Time | Base::TimeTz) && !time_part(part) {
         return Err(type_err(
             &format!("{part:?} is not a part of a TIME"),
             &[&x],
         ));
     }
-    if !x.ty.is_temporal() && !matches!(x.ty.base, Base::Interval | Base::Time) {
+    if !x.ty.is_temporal() && !matches!(x.ty.base, Base::Interval | Base::Time | Base::TimeTz) {
         return Err(type_err(
             "date_part() needs a DATE, TIMESTAMP or INTERVAL",
             &[&x],
@@ -1837,6 +2201,35 @@ fn tstz_scalar(name: &str, mut args: Vec<Expr>) -> R<Result<Expr, Vec<Expr>>> {
         ExprKind::Lit(Lit::Text(t)) => Some(t.to_ascii_lowercase()),
         _ => None,
     });
+    // TIME WITH TIME ZONE: its offset, and moving it to another zone.
+    if args.iter().any(|a| a.ty.base == Base::TimeTz) {
+        return Ok(Ok(match name {
+            "date_part" | "datepart"
+                if matches!(
+                    part.as_deref(),
+                    Some("timezone" | "timezone_hour" | "timezone_minute")
+                ) =>
+            {
+                let which = match part.as_deref() {
+                    Some("timezone") => 0,
+                    Some("timezone_hour") => 1,
+                    _ => 2,
+                };
+                let x = args.pop().unwrap();
+                lifted(
+                    Func::Rt("tz_part"),
+                    vec![Expr::lit(Lit::Int(which), Ty::non_null(Base::BIGINT)), x],
+                    Base::BIGINT,
+                )
+            }
+            "timezone" if args.len() == 2 => {
+                let x = args.pop().unwrap();
+                let z = sig(name, args, &[P::Text], 0)?.pop().unwrap();
+                lifted(Func::Rt("at_zone"), vec![z, x], Base::TimeTz)
+            }
+            _ => return Ok(Err(args)),
+        }));
+    }
     Ok(Ok(match name {
         "now" | "current_timestamp" | "get_current_timestamp" | "transaction_timestamp" => {
             if !args.is_empty() {
@@ -1847,6 +2240,22 @@ fn tstz_scalar(name: &str, mut args: Vec<Expr>) -> R<Result<Expr, Vec<Expr>>> {
         "to_timestamp" => {
             let args = sig(name, args, &[P::Dbl], 0)?;
             lifted(Func::Rt("to_timestamp"), args, Tz)
+        }
+        "current_time" | "get_current_time" => {
+            if !args.is_empty() {
+                return Err(format!("{name}() takes no arguments"));
+            }
+            mk(Func::Rt("current_time"), args, Ty::non_null(Base::TimeTz))
+        }
+        "time_bucket" if args.get(2).is_some_and(|a| a.ty.base == Base::Text) => {
+            // In the zone's wall-clock time.
+            if args.len() != 3 || args[1].ty.base != Tz {
+                return Err("time_bucket() with a time zone needs (INTERVAL, TIMESTAMP WITH TIME ZONE, VARCHAR)".into());
+            }
+            let z = sig(name, vec![args.pop().unwrap()], &[P::Text], 0)?.pop().unwrap();
+            let x = args.pop().unwrap();
+            let w = sig(name, args, &[P::Iv], 0)?.pop().unwrap();
+            lifted(Func::Rt("time_bucket_zone"), vec![w, x, z], Tz)
         }
         "make_timestamptz" => {
             if args.len() == 7 {
@@ -1906,9 +2315,6 @@ fn tstz_scalar(name: &str, mut args: Vec<Expr>) -> R<Result<Expr, Vec<Expr>>> {
             scalar(name, args.into_iter().map(utc).collect())?
         }
         "time_bucket" => {
-            if args.get(2).is_some_and(|a| a.ty.base == Base::Text) {
-                return Err("time_bucket() with a time zone is not supported yet".into());
-            }
             let r = scalar(name, args.into_iter().map(utc).collect())?;
             lifted(Func::Rt("utc_tstz"), vec![r], Tz)
         }

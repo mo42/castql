@@ -12,12 +12,12 @@ fn shop_example_runs() {
         .status()
         .expect("run sqlc");
     assert!(status.success());
-    // Read by other models: materialized as Parquet.
+    // Read by other queries: materialized as Parquet.
     let out = root.join("target/out");
     let pq = std::fs::read(out.join("customer_revenue.parquet")).unwrap();
     assert!(pq.starts_with(b"PAR1") && pq.ends_with(b"PAR1"));
     assert!(!out.join("customer_revenue.csv").exists());
-    // Final models are CSV; these read customer_revenue back.
+    // Final queries are CSV; these read customer_revenue back.
     let top = std::fs::read_to_string(out.join("top_customers.csv")).unwrap();
     assert_eq!(
         top,
@@ -36,9 +36,9 @@ fn shop_example_runs() {
 #[test]
 fn cycles_are_rejected() {
     let dir = std::env::temp_dir().join(format!("sqlc-cycle-{}", std::process::id()));
-    std::fs::create_dir_all(dir.join("models")).unwrap();
-    std::fs::write(dir.join("models/a.sql"), "SELECT * FROM b").unwrap();
-    std::fs::write(dir.join("models/b.sql"), "SELECT * FROM a").unwrap();
+    std::fs::create_dir_all(dir.join("queries")).unwrap();
+    std::fs::write(dir.join("queries/a.sql"), "SELECT * FROM b").unwrap();
+    std::fs::write(dir.join("queries/b.sql"), "SELECT * FROM a").unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_sqlc"))
         .args(["build", "-p"])
         .arg(&dir)
@@ -52,10 +52,10 @@ fn cycles_are_rejected() {
 #[test]
 fn failing_model_only_skips_downstream() {
     let dir = std::env::temp_dir().join(format!("sqlc-isolation-{}", std::process::id()));
-    std::fs::create_dir_all(dir.join("models")).unwrap();
-    std::fs::write(dir.join("models/good.sql"), "SELECT 1 AS x").unwrap();
-    std::fs::write(dir.join("models/bad.sql"), "SELECT 'a' + 1 AS y").unwrap();
-    std::fs::write(dir.join("models/after_bad.sql"), "SELECT * FROM bad").unwrap();
+    std::fs::create_dir_all(dir.join("queries")).unwrap();
+    std::fs::write(dir.join("queries/good.sql"), "SELECT 1 AS x").unwrap();
+    std::fs::write(dir.join("queries/bad.sql"), "SELECT 'a' + 1 AS y").unwrap();
+    std::fs::write(dir.join("queries/after_bad.sql"), "SELECT * FROM bad").unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_sqlc"))
         .args(["run", "--portable", "-p"])
         .arg(&dir)
@@ -78,7 +78,7 @@ fn failing_model_only_skips_downstream() {
 fn parallel_matches_sequential() {
     let dir = std::env::temp_dir().join(format!("sqlc-parallel-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("models")).unwrap();
+    std::fs::create_dir_all(dir.join("queries")).unwrap();
     std::fs::create_dir_all(dir.join("seeds")).unwrap();
     let mut csv = String::from("id,grp,name,v,note\n");
     for i in 0..3000 {
@@ -102,7 +102,7 @@ fn parallel_matches_sequential() {
         dim += &format!("{g},g{g}\n");
     }
     std::fs::write(dir.join("seeds/dim.csv"), dim).unwrap();
-    let models = [
+    let queries = [
         ("rows", "SELECT id, name, v FROM t WHERE v > 500"),
         (
             "agg",
@@ -129,8 +129,8 @@ fn parallel_matches_sequential() {
         ("cte", "WITH c AS (SELECT id, v FROM t WHERE v < 100) SELECT * FROM c"),
         ("stray", "SELECT grp, string_agg(name, '|') AS names FROM s GROUP BY grp"),
     ];
-    for (name, sql) in models {
-        std::fs::write(dir.join(format!("models/{name}.sql")), sql).unwrap();
+    for (name, sql) in queries {
+        std::fs::write(dir.join(format!("queries/{name}.sql")), sql).unwrap();
     }
     let run = |threads: &str, agg_local_max: &str| {
         let out = Command::new(env!("CARGO_BIN_EXE_sqlc"))
@@ -162,7 +162,7 @@ fn parallel_matches_sequential() {
     let spilled = run("5", "3");
     let spilled_seq = run("1", "2");
     std::fs::remove_dir_all(&dir).unwrap();
-    assert_eq!(seq.len(), models.len());
+    assert_eq!(seq.len(), queries.len());
     for (name, data) in &seq {
         assert!(
             par[name] == *data,
@@ -184,7 +184,7 @@ fn parallel_matches_sequential() {
 fn presorted_inputs_skip_sorts() {
     let dir = std::env::temp_dir().join(format!("sqlc-presorted-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("models")).unwrap();
+    std::fs::create_dir_all(dir.join("queries")).unwrap();
     std::fs::create_dir_all(dir.join("seeds")).unwrap();
     let mut csv = String::from("id,g,name,v\n");
     for i in 0..4000u64 {
@@ -244,10 +244,10 @@ fn presorted_inputs_skip_sorts() {
         ),
     ];
     for (name, sql) in upstream {
-        std::fs::write(dir.join(format!("models/{name}.sql")), sql).unwrap();
+        std::fs::write(dir.join(format!("queries/{name}.sql")), sql).unwrap();
     }
     for (name, sql, _) in downstream {
-        std::fs::write(dir.join(format!("models/{name}.sql")), sql).unwrap();
+        std::fs::write(dir.join(format!("queries/{name}.sql")), sql).unwrap();
     }
     let sqlc = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_sqlc"))
@@ -271,7 +271,7 @@ fn presorted_inputs_skip_sorts() {
     for (name, sql, up) in downstream {
         let path = format!("FROM 'target/out/{up}.parquet' {up}");
         let sql = sql.replace(&format!("FROM {up}"), &path);
-        std::fs::write(dir.join(format!("models/{name}_ref.sql")), sql).unwrap();
+        std::fs::write(dir.join(format!("queries/{name}_ref.sql")), sql).unwrap();
     }
     sqlc(&["run"]);
     for (name, _, _) in downstream {

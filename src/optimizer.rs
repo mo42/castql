@@ -141,6 +141,7 @@ fn walk_mut(p: &mut Plan, f: &mut dyn FnMut(&mut Plan)) {
         Plan::Filter { input, .. }
         | Plan::Project { input, .. }
         | Plan::Expand { input, .. }
+        | Plan::Unnest { input, .. }
         | Plan::Aggregate { input, .. }
         | Plan::Sort { input, .. }
         | Plan::Ordered { input, .. }
@@ -226,7 +227,7 @@ fn compare(f: Func, a: &Lit, b: &Lit) -> Option<bool> {
         _ => {
             let (x, y) = (num(a)?, num(b)?);
             if x.is_nan() || y.is_nan() {
-                return None; // DuckDB orders NaN above everything; leave it to the runtime
+                return None; // NaN orders above everything; leave it to the runtime
             }
             x.partial_cmp(&y)?
         }
@@ -471,6 +472,11 @@ fn fold_plan(p: Plan) -> Plan {
                 .map(|s| s.into_iter().map(fold).collect())
                 .collect(),
         },
+        Plan::Unnest { input, cols, lists } => Plan::Unnest {
+            input: b(input),
+            cols,
+            lists: lists.into_iter().map(fold).collect(),
+        },
         Plan::Window {
             input,
             partition,
@@ -621,6 +627,26 @@ fn push(p: Plan, mut preds: Vec<Expr>, cols: &[ColInfo]) -> Plan {
                     input: Box::new(push(*input, down, cols)),
                     cols: ecols,
                     sets,
+                },
+                keep,
+            )
+        }
+        Plan::Unnest {
+            input,
+            cols: ucols,
+            lists,
+        } => {
+            // Predicates on the input's columns hold for every element.
+            let (keep, down): (Vec<_>, Vec<_>) = preds.into_iter().partition(|e| {
+                let mut r = BTreeSet::new();
+                e.cols(&mut r);
+                ucols.iter().any(|c| r.contains(c))
+            });
+            wrap(
+                Plan::Unnest {
+                    input: Box::new(push(*input, down, cols)),
+                    cols: ucols,
+                    lists,
                 },
                 keep,
             )
@@ -986,19 +1012,26 @@ fn prune(p: Plan, req: &BTreeSet<ColId>, used: &mut [BTreeSet<usize>]) -> Plan {
             on,
             remap,
         } => {
-            let remap: Vec<(ColId, ColId)> =
-                remap.into_iter().filter(|(n, _)| req.contains(n)).collect();
             let mut r = req.clone();
-            r.extend(remap.iter().map(|m| m.1));
+            r.extend(remap.iter().filter(|(n, _)| req.contains(n)).map(|m| m.1));
             if let Some(e) = &on {
                 e.cols(&mut r);
             }
             let lo: BTreeSet<ColId> = left.output().into_iter().collect();
             let ro: BTreeSet<ColId> = right.output().into_iter().collect();
+            let left = prune(*left, &r.intersection(&lo).copied().collect(), used);
+            let right = prune(*right, &r.intersection(&ro).copied().collect(), used);
+            // A NULL-extended column kept for the condition alone is still
+            // re-exposed under its nullable id (never as the original).
+            let kept: BTreeSet<ColId> = left.output().into_iter().chain(right.output()).collect();
+            let remap: Vec<(ColId, ColId)> = remap
+                .into_iter()
+                .filter(|(n, o)| req.contains(n) || kept.contains(o))
+                .collect();
             Plan::Join {
                 kind,
-                left: Box::new(prune(*left, &r.intersection(&lo).copied().collect(), used)),
-                right: Box::new(prune(*right, &r.intersection(&ro).copied().collect(), used)),
+                left: Box::new(left),
+                right: Box::new(right),
                 on,
                 remap,
             }
@@ -1055,6 +1088,19 @@ fn prune(p: Plan, req: &BTreeSet<ColId>, used: &mut [BTreeSet<usize>]) -> Plan {
                 input: Box::new(prune(*input, &r, used)),
                 cols,
                 sets,
+            }
+        }
+        Plan::Unnest { input, cols, lists } => {
+            // Rows count even if no column is used: all lists stay.
+            let mut r: BTreeSet<ColId> =
+                req.iter().filter(|c| !cols.contains(c)).copied().collect();
+            for e in &lists {
+                e.cols(&mut r);
+            }
+            Plan::Unnest {
+                input: Box::new(prune(*input, &r, used)),
+                cols,
+                lists,
             }
         }
         Plan::Distinct { input } => {

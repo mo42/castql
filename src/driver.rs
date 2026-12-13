@@ -1,14 +1,14 @@
-//! Turns models into native binaries and executes them in dependency order.
+//! Turns queries into native binaries and executes them in dependency order.
 //!
 //! Artifacts live in `<root>/target/`:
 //!   runtime/<key>/      the runtime header, precompiled header and object
 //!                       files, built once per compiler and flags
-//!   build/<model>.cpp   generated source (also the build cache key)
-//!   bin/<model>         the compiled, single-purpose executable
-//!   out/<model>.csv     the materialized result of the last run; models
-//!   out/<model>.parquet that other models read are written as Parquet
+//!   build/<query>.cpp   generated source (also the build cache key)
+//!   bin/<query>         the compiled, single-purpose executable
+//!   out/<query>.csv     the materialized result of the last run; queries
+//!   out/<query>.parquet that other queries read are written as Parquet
 
-use crate::compiler::{compile_model, Catalog};
+use crate::compiler::{compile, Catalog};
 use crate::project::{waves, Project};
 use crate::types::Schema;
 use std::collections::{BTreeMap, HashSet};
@@ -72,7 +72,7 @@ pub const RUNTIME_IO_CPP: &str = include_str!("../runtime/sqlc_io.cpp");
 
 /// The runtime, built once per compiler and flags in
 /// `target/runtime/<key>/`: the header, a precompiled header and the object
-/// files of `sqlc_runtime.cpp` and `sqlc_io.cpp`, which every model links.
+/// files of `sqlc_runtime.cpp` and `sqlc_io.cpp`, which every query links.
 pub struct Runtime {
     pub key: String,
     dir: PathBuf,
@@ -173,7 +173,7 @@ fn prepare_runtime(project: &Project, opts: &Options) -> Result<Runtime, String>
         publish("sqlc_io.cpp", RUNTIME_IO_CPP)?;
         // The object files and the precompiled header are built in parallel.
         // The header is built in place (clang records its path) and is
-        // optional: without it, models just parse the header.
+        // optional: without it, queries just parse the header.
         let (r_obj, r_io, r_pch) = std::thread::scope(|sc| {
             let h = sc
                 .spawn(|| need_pch.then(|| build("sqlc_runtime.hpp", &pch, &["-x", "c++-header"])));
@@ -293,23 +293,25 @@ pub struct Generated {
     pub plan: String,
 }
 
-/// Why a model could not be built or run.
+/// Why a query could not be built or run.
 #[derive(Clone)]
 pub enum Failure {
     Error(String),
-    /// An upstream model failed.
+    /// An upstream query failed.
     Skipped(String),
 }
 
 pub type Failures = BTreeMap<String, Failure>;
 
-/// Generates C++ for the given models (which must be in dependency order).
-/// Upstream models outside `order` are code-generated too, since their output
-/// schemas are needed. A model that fails to compile doesn't stop the others;
-/// only its downstream models are skipped.
+/// Generates C++ for the given queries (which must be in dependency order).
+/// Upstream queries outside `order` are code-generated too, since their output
+/// schemas are needed. A query that fails to compile doesn't stop the others;
+/// only its downstream queries are skipped.
 pub fn generate(project: &Project, order: &[String]) -> Result<(Vec<Generated>, Failures), String> {
     let full = project.execution_order(order)?;
     let mut schemas: BTreeMap<String, Schema> = BTreeMap::new();
+    // Tables written by the scripts compiled so far.
+    let mut tables: BTreeMap<String, crate::binder::TableInfo> = BTreeMap::new();
     let mut out = vec![];
     let mut failures = Failures::new();
     for name in &full {
@@ -323,10 +325,15 @@ pub fn generate(project: &Project, order: &[String]) -> Result<(Vec<Generated>, 
             models: &schemas,
             seeds: &project.seeds,
             out_dir: OUT_DIR,
+            attach: &model.attach,
+            tables: &tables,
         };
-        match compile_model(name, &model.query, &cat) {
+        match compile(name, model, &cat) {
             Ok(compiled) => {
-                schemas.insert(name.clone(), compiled.schema.clone());
+                if model.query.is_some() {
+                    schemas.insert(name.clone(), compiled.schema.clone());
+                }
+                tables.extend(compiled.tables);
                 if order.contains(name) {
                     out.push(Generated {
                         name: name.clone(),
@@ -358,7 +365,7 @@ pub struct Built {
     pub size: u64,
 }
 
-/// Compiles all generated programs in parallel. A model is only recompiled
+/// Compiles all generated programs in parallel. A query is only recompiled
 /// when its generated source (or the compiler flags) changed.
 pub fn build(
     project: &Project,
@@ -399,7 +406,18 @@ pub fn build(
                     break;
                 }
                 let g = &gens[i];
-                let src = format!("{stamp}{}", g.cpp);
+                // DuckDB's library (loaded by programs reading DuckDB files)
+                // does not load into a static program: those link the C
+                // library dynamically.
+                let mut flags = flags.clone();
+                let mut src = format!("{stamp}{}", g.cpp);
+                let duck = g.cpp.contains("sqlc::duckdb_export(")
+                    || g.cpp.contains("json_serialize_sql_f");
+                if duck && flags.iter().any(|f| f == "-static") {
+                    flags.retain(|f| f != "-static");
+                    flags.extend(["-static-libstdc++".into(), "-static-libgcc".into()]);
+                    src = format!("// link: dynamic C library\n{src}");
+                }
                 let r = compile_one(&g.name, &src, &build_dir, &bin_dir, opts, &flags, objs);
                 results.lock().unwrap()[i] = Some(r);
             });
@@ -414,7 +432,7 @@ pub fn build(
             }
         }
     }
-    // Models downstream of a C++ compile failure can't run either.
+    // Queries downstream of a C++ compile failure can't run either.
     for name in order {
         if !failures.contains_key(name) {
             if let Some(d) = project.models[name]
@@ -491,8 +509,8 @@ enum Outcome {
     Skipped(String),
 }
 
-/// Executes built models wave by wave; models within a wave run in parallel.
-/// A failing model causes everything downstream of it to be skipped.
+/// Executes built queries wave by wave; queries within a wave run in parallel.
+/// A failing query causes everything downstream of it to be skipped.
 pub fn run(project: &Project, order: &[String], opts: &Options) -> Result<(), String> {
     let (built, failures) = build(project, order, opts)?;
     let bins: BTreeMap<&str, &Built> = built.iter().map(|b| (b.name.as_str(), b)).collect();
@@ -505,7 +523,7 @@ pub fn run(project: &Project, order: &[String], opts: &Options) -> Result<(), St
     for wave in waves(order, project) {
         let jobs = opts.jobs.max(1);
         for chunk in wave.chunks(jobs) {
-            // Models running at the same time share the cores (unless the
+            // Queries running at the same time share the cores (unless the
             // user chose a thread count).
             let threads = std::env::var_os("SQLC_THREADS").is_none().then(|| {
                 let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -524,7 +542,11 @@ pub fn run(project: &Project, order: &[String], opts: &Options) -> Result<(), St
                         let failure = failures.get(name).cloned();
                         let out_dir = &out_dir;
                         let root = &project.root;
-                        let file = project.output_file(name);
+                        // A script without a query has no result file.
+                        let file = project.models[name]
+                            .query
+                            .is_some()
+                            .then(|| project.output_file(name));
                         s.spawn(move || {
                             match failure {
                                 Some(Failure::Error(e)) => {
@@ -539,7 +561,10 @@ pub fn run(project: &Project, order: &[String], opts: &Options) -> Result<(), St
                                 return (name.clone(), Outcome::Skipped(d));
                             }
                             let bin = bin.expect("built");
-                            (name.clone(), execute(&file, &bin, root, out_dir, threads))
+                            (
+                                name.clone(),
+                                execute(file.as_deref(), &bin, root, out_dir, threads),
+                            )
                         })
                     })
                     .collect();
@@ -572,23 +597,54 @@ pub fn run(project: &Project, order: &[String], opts: &Options) -> Result<(), St
     }
     println!("Done. OK={n_ok} ERROR={n_err} SKIP={n_skip}");
     if n_err > 0 || n_skip > 0 {
-        Err(format!("{} model(s) did not complete", n_err + n_skip))
+        Err(format!(
+            "{} quer{} did not complete",
+            n_err + n_skip,
+            if n_err + n_skip == 1 { "y" } else { "ies" }
+        ))
     } else {
         Ok(())
     }
 }
 
-/// Runs a model's binary, writing `out_dir/file` (CSV or Parquet, by its
-/// extension).
-fn execute(file: &str, bin: &Path, root: &Path, out_dir: &Path, threads: Option<usize>) -> Outcome {
-    let tmp = out_dir.join(format!(".{file}.tmp"));
-    let dst = out_dir.join(file);
+/// Runs a query's binary, writing `out_dir/file` (CSV or Parquet, by its
+/// extension), if the query has a result.
+fn execute(
+    file: Option<&str>,
+    bin: &Path,
+    root: &Path,
+    out_dir: &Path,
+    threads: Option<usize>,
+) -> Outcome {
     let start = Instant::now();
     let mut cmd = Command::new(bin);
-    cmd.arg(&tmp).current_dir(root);
+    cmd.current_dir(root);
     if let Some(t) = threads {
         cmd.env("SQLC_THREADS", t.to_string());
     }
+    let Some(file) = file else {
+        // A script: it prints the rows its last statement affected.
+        let output = match cmd.output() {
+            Ok(o) => o,
+            Err(e) => return Outcome::Failed(format!("cannot execute {}: {e}", bin.display())),
+        };
+        let ms = start.elapsed().as_millis();
+        if !output.status.success() {
+            let mut msg = String::from_utf8_lossy(&output.stderr).to_string();
+            if msg.trim().is_empty() {
+                msg = format!("exited with {}", output.status);
+            }
+            return Outcome::Failed(msg);
+        }
+        let rows = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        return Outcome::Ok { rows, ms };
+    };
+    let tmp = out_dir.join(format!(".{file}.tmp"));
+    let dst = out_dir.join(file);
+    cmd.arg(&tmp);
     let output = match cmd.output() {
         Ok(o) => o,
         Err(e) => return Outcome::Failed(format!("cannot execute {}: {e}", bin.display())),
@@ -605,7 +661,7 @@ fn execute(file: &str, bin: &Path, root: &Path, out_dir: &Path, threads: Option<
     if let Err(e) = std::fs::rename(&tmp, &dst) {
         return Outcome::Failed(format!("{}: {e}", dst.display()));
     }
-    // The output in the other format, from before the model gained or lost
+    // The output in the other format, from before the query gained or lost
     // its readers, is stale.
     for ext in ["csv", "parquet"] {
         let other = dst.with_extension(ext);

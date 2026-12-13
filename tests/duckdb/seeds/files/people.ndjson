@@ -1,0 +1,4 @@
+{"id": 1, "name": "ann", "score": 1.5, "ok": true, "tags": ["x", "y"], "addr": {"city": "B", "zip": 10115}, "d": "2024-01-02", "ts": "2024-01-02 10:00:00", "mixed": 1, "n": null, "big": 1}
+{"id": 2, "name": null, "score": 2, "ok": false, "tags": [], "addr": {"city": "M"}, "d": "2024-02-03", "ts": "2024-01-02T11:00:00Z", "mixed": "a", "n": null, "big": 99999999999999999999, "extra": [1, 2.5]}
+
+{"id": 3, "score": -1e3, "tags": null, "addr": null, "mixed": [1, {"a": [ 1 , 2.50 ]}], "n": null, "big": -5, "extra": [7]}

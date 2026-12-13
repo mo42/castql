@@ -2,7 +2,7 @@
 //! syntax that sqlparser does not handle (yet):
 //!
 //! - `x ** y` and `x ^ y`: power (sqlparser reads `^` as XOR), binding
-//!   tighter than `*` as in DuckDB
+//!   tighter than `*`
 //! - `s ^@ prefix`: `starts_with(s, prefix)`
 //! - `s [NOT] GLOB pattern`: `glob(s, pattern)`
 //! - `@x`: `abs(x)`
@@ -10,6 +10,8 @@
 //! - unary `-` and `+` bind tighter than `^` (`-2 ^ 2` is 4)
 //! - `E'...'` strings with backslash escapes
 //! - `* ILIKE 'pattern'` and `* RENAME (a AS b)`
+//! - list comprehensions `[expr FOR x[, i] IN list [IF cond]]`:
+//!   `list_transform(list_filter(list, lambda x: cond), lambda x: expr)`
 //!
 //! It reports itself as `DuckDbDialect`, so that sqlparser's own
 //! DuckDB-specific parsing (`dialect_of!(self is DuckDbDialect)`) applies.
@@ -31,6 +33,43 @@ pub struct SqlcDialect;
 const POWER_PREC: u8 = 45;
 
 /// A call of a function, as the parser would produce for `name(args)`.
+/// `json_group_array(x)` → `to_json(list(x))`, `json_group_object(k, v)`
+/// → `__json_group_object(list(k), list(to_json(v)))` (FILTER and ORDER BY
+/// stay with each `list`).
+pub fn rewrite_json_aggs(q: &mut sqlparser::ast::Query) {
+    let _ = sqlparser::ast::visit_expressions_mut(q, |e| {
+        if let Expr::Function(f) = e {
+            let name = f.name.to_string().to_ascii_lowercase();
+            if f.over.is_none() && (name == "json_group_array" || name == "json_group_object") {
+                let mut l = f.clone();
+                l.name = ObjectName::from(vec![Ident::new("list")]);
+                if name == "json_group_array" {
+                    *e = call("to_json", vec![Expr::Function(l)]);
+                } else if let FunctionArguments::List(args) = &f.args {
+                    if args.args.len() == 2 {
+                        let (mut k, mut v) = (l.clone(), l);
+                        if let (FunctionArguments::List(ka), FunctionArguments::List(va)) =
+                            (&mut k.args, &mut v.args)
+                        {
+                            ka.args.truncate(1);
+                            va.args.remove(0);
+                            if let FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) = &mut va.args[0]
+                            {
+                                *x = call("to_json", vec![x.clone()]);
+                            }
+                        }
+                        *e = call(
+                            "__json_group_object",
+                            vec![Expr::Function(k), Expr::Function(v)],
+                        );
+                    }
+                }
+            }
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+}
+
 pub fn call(name: &str, args: Vec<Expr>) -> Expr {
     Expr::Function(Function {
         name: ObjectName::from(vec![Ident::new(name)]),
@@ -48,6 +87,98 @@ pub fn call(name: &str, args: Vec<Expr>) -> Expr {
         null_treatment: None,
         over: None,
         within_group: vec![],
+    })
+}
+
+/// Whether the `[` at the parser's position opens a list comprehension:
+/// `FOR` directly inside it, before its `]`.
+fn is_comprehension(p: &Parser) -> bool {
+    let mut depth = 0usize;
+    for k in 1.. {
+        match &p.peek_nth_token_ref(k).token {
+            Token::EOF => return false,
+            Token::LBracket | Token::LParen | Token::LBrace => depth += 1,
+            Token::RBracket | Token::RParen | Token::RBrace => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            t if depth == 0 && is_word(t, Keyword::FOR) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn lambda(params: &[Ident], body: Expr) -> Expr {
+    use sqlparser::ast::{
+        LambdaFunction, LambdaFunctionParameter, LambdaSyntax, OneOrManyWithParens,
+    };
+    let ps: Vec<LambdaFunctionParameter> = params
+        .iter()
+        .map(|n| LambdaFunctionParameter {
+            name: n.clone(),
+            data_type: None,
+        })
+        .collect();
+    Expr::Lambda(LambdaFunction {
+        params: if ps.len() == 1 {
+            OneOrManyWithParens::One(ps.into_iter().next().unwrap())
+        } else {
+            OneOrManyWithParens::Many(ps)
+        },
+        body: Box::new(body),
+        syntax: LambdaSyntax::LambdaKeyword,
+    })
+}
+
+/// `[expr FOR x[, i] IN list [IF cond]]`
+fn parse_comprehension(p: &mut Parser) -> Result<Expr, ParserError> {
+    p.expect_token(&Token::LBracket)?;
+    let e = p.parse_expr()?;
+    p.expect_keyword(Keyword::FOR)?;
+    let mut params = vec![p.parse_identifier()?];
+    if p.consume_token(&Token::Comma) {
+        params.push(p.parse_identifier()?);
+    }
+    p.expect_keyword(Keyword::IN)?;
+    let list = p.parse_expr()?;
+    let cond = if p.parse_keyword(Keyword::IF) {
+        Some(p.parse_expr()?)
+    } else {
+        None
+    };
+    p.expect_token(&Token::RBracket)?;
+    Ok(match cond {
+        None => call("list_transform", vec![list, lambda(&params, e)]),
+        Some(c) if params.len() == 1 => call(
+            "list_transform",
+            vec![
+                call("list_filter", vec![list, lambda(&params, c)]),
+                lambda(&params, e),
+            ],
+        ),
+        // The index counts the unfiltered elements:
+        // flatten([CASE WHEN c THEN [e] ELSE [] END FOR x, i IN list]).
+        Some(c) => {
+            use sqlparser::ast::{Array, CaseWhen};
+            let arr = |elem: Vec<Expr>| Expr::Array(Array { elem, named: false });
+            let case = Expr::Case {
+                case_token: sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
+                end_token: sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
+                operand: None,
+                conditions: vec![CaseWhen {
+                    condition: c,
+                    result: arr(vec![e]),
+                }],
+                else_result: Some(Box::new(arr(vec![]))),
+            };
+            call(
+                "flatten",
+                vec![call("list_transform", vec![list, lambda(&params, case)])],
+            )
+        }
     })
 }
 
@@ -76,6 +207,8 @@ impl Dialect for SqlcDialect {
             return Some(Ok(POWER_PREC));
         }
         match t {
+            // JSON `->` / `->>`: left to right, as tight as `||`.
+            Token::Arrow | Token::LongArrow => Some(Ok(self.prec_value(Precedence::MulDivModOp))),
             Token::CaretAt => Some(Ok(self.prec_value(Precedence::Eq))),
             _ if is_word(t, Keyword::GLOB) => Some(Ok(self.prec_value(Precedence::Like))),
             _ => None,
@@ -131,6 +264,22 @@ impl Dialect for SqlcDialect {
     }
 
     fn parse_prefix(&self, p: &mut Parser) -> Option<Result<Expr, ParserError>> {
+        if p.peek_token_ref().token == Token::LBracket && is_comprehension(p) {
+            return Some(parse_comprehension(p));
+        }
+        // `j -> 'a'` is JSON, not a lambda: lambdas are `lambda x: …`
+        // (an arrow lambda is an error, reported by the binder).
+        if let Token::Word(w) = &p.peek_token_ref().token {
+            if w.keyword == Keyword::NoKeyword || w.quote_style.is_some() {
+                if p.peek_nth_token_ref(1).token == Token::Arrow {
+                    let w = w.clone();
+                    p.next_token();
+                    return Some(Ok(Expr::Identifier(
+                        w.into_ident(p.get_current_token().span),
+                    )));
+                }
+            }
+        }
         match &p.peek_token_ref().token {
             Token::Minus | Token::Plus => {
                 let op = if p.next_token().token == Token::Minus {

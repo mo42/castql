@@ -50,6 +50,43 @@ namespace sqlc {
 size_t threads();
 // Records the program's arguments (for retry_sequential).
 void set_args(int argc, char** argv);
+// Before reading PostgreSQL: makes room for libpq (see the definition).
+void reserve_static_tls();
+
+// The tables of a query's script (CREATE TABLE, INSERT, ...; see dml.rs in
+// sqlc). Each statement writes the table's new version to a staging file
+// next to it; commit() moves the last versions into place and removes
+// dropped tables, so a script that fails changes no file.
+class Script {
+public:
+  // Per table: its file and its name (in messages).
+  explicit Script(std::vector<std::pair<std::string, std::string>> tables);
+  ~Script();
+  // CREATE TABLE: whether to write it (false: IF NOT EXISTS and it exists).
+  bool create(size_t t, bool replace, bool if_not_exists);
+  // INSERT, UPDATE, DELETE: the table must exist.
+  void need(size_t t);
+  // The staging file statement `step` writes table t's new version to.
+  const char* stage(size_t t, size_t step);
+  // The staging file holds the table now.
+  void staged(size_t t);
+  void drop(size_t t, bool if_exists);
+  void commit();
+  // On failure: removes the staging files (the tables stay as they were).
+  void abandon();
+  // The file holding table t now.
+  const char* path(size_t t) const;
+
+private:
+  struct Table {
+    std::string path, name, cur, pending;
+    bool exists, existed;
+    std::vector<std::string> staged;
+  };
+  std::vector<Table> t_;
+};
+// The file holding table t of the running script now.
+const char* table_path(size_t t);
 // Set on a thread reading a CSV part whose start was found by counting
 // quotes: if quotes are not balanced (a stray quote inside an unquoted
 // field), the start may be wrong, and so may any error the thread hits.
@@ -206,6 +243,13 @@ template <class T> struct is_opt<std::optional<T>> : std::true_type {
   using inner = T;
 };
 template <class T> constexpr bool is_opt_v = is_opt<std::decay_t<T>>::value;
+template <class T> struct unopt {
+  using type = T;
+};
+template <class T> struct unopt<std::optional<T>> {
+  using type = T;
+};
+template <class T> using unopt_t = typename unopt<std::decay_t<T>>::type;
 
 template <class T> inline bool is_null(const T& x) {
   if constexpr (std::is_same_v<std::decay_t<T>, std::nullopt_t>)
@@ -222,6 +266,27 @@ template <class T> inline decltype(auto) val(const T& x) {
   else
     return (x);
 }
+// A temporary's value is moved out: a reference to it would dangle (`auto&&
+// c = val(f(...))`).
+template <class T>
+  requires(!std::is_reference_v<T>)
+inline auto val(T&& x) {
+  if constexpr (is_opt_v<T>)
+    return std::move(*x);
+  else
+    return std::move(x);
+}
+
+// A value written to a NOT NULL column.
+template <class R, class T, class M> inline R not_null(const T& x, const M& msg) {
+  if constexpr (is_opt_v<T>) {
+    if (!x)
+      fail(std::string(std::string_view(msg)));
+    return R(*x);
+  } else {
+    return R(x);
+  }
+}
 
 template <class T> inline bool truthy(const T& x) {
   if constexpr (is_opt_v<T>)
@@ -232,7 +297,12 @@ template <class T> inline bool truthy(const T& x) {
 
 template <class F, class... A> inline auto lift(F f, const A&... a) {
   using R = std::decay_t<decltype(f(val(a)...))>;
-  if constexpr ((is_opt_v<A> || ...)) {
+  if constexpr ((is_opt_v<A> || ...) && is_opt_v<R>) {
+    // f itself may return NULL: one level of optional.
+    if ((is_null(a) || ...))
+      return R{};
+    return R{f(val(a)...)};
+  } else if constexpr ((is_opt_v<A> || ...)) {
     if ((is_null(a) || ...))
       return std::optional<R>{};
     return std::optional<R>{f(val(a)...)};
@@ -268,7 +338,7 @@ template <class T> constexpr bool int_fits(__int128 v) {
   return v >= int_min<T>() && v <= int_max<T>();
 }
 inline __int128 i128_of(int64_t hi, uint64_t lo) { return (__int128(hi) << 64) | lo; }
-// The name DuckDB's error messages use for an integer type: INT32, UINT8, ...
+// The name error messages use for an integer type: INT32, UINT8, ...
 template <class T> inline std::string int_label() {
   return std::string(is_signed_int_v<T> ? "INT" : "UINT") + std::to_string(sizeof(T) * 8);
 }
@@ -287,7 +357,7 @@ inline std::string to_text(T v) {
     return std::string(buf, r.ptr);
   }
 }
-// Formats a double like DuckDB: shortest round-trip form, "100.0" not "100".
+// Formats a double: shortest round-trip form, "100.0" not "100".
 size_t format_double(double v, char* buf, size_t cap);
 std::string to_text(double v);
 inline std::string to_text(bool v) { return v ? "true" : "false"; }
@@ -297,7 +367,7 @@ inline std::string to_text(std::string_view v) { return std::string(v); }
 //
 // DATE: days since 1970-01-01. TIMESTAMP: microseconds since 1970-01-01.
 // INTERVAL: (months, days, micros), compared after normalizing 30 days to
-// a month and 24 hours to a day, as in DuckDB. DECIMAL(w, s): Dec<s>, a
+// a month and 24 hours to a day. DECIMAL(w, s): Dec<s>, a
 // 128-bit integer scaled by 10^s (the width only matters at compile time
 // and in casts).
 
@@ -317,7 +387,7 @@ struct Timestamp {
 };
 // TIMESTAMP WITH TIME ZONE: microseconds since 1970-01-01 00:00:00 UTC;
 // shown, and taken apart, in the session time zone (`TZ`, else
-// /etc/localtime), as DuckDB does.
+// /etc/localtime).
 struct TimestampTz {
   int64_t micros = 0;
   TimestampTz() = default;
@@ -340,6 +410,22 @@ int64_t zone_utc(const Zone& z, int64_t local_micros);
 struct Time {
   int64_t micros = 0;
   auto operator<=>(const Time&) const = default;
+};
+// TIME WITH TIME ZONE: a time of day and its UTC offset (seconds, east
+// positive). Ordered by the UTC time (not wrapped to a day),
+// then larger offsets first; equal only with equal offsets.
+struct TimeTz {
+  int64_t micros = 0;
+  int32_t offset = 0;
+  TimeTz() = default;
+  constexpr TimeTz(int64_t us, int32_t off) : micros(us), offset(off) {}
+  constexpr int64_t utc() const { return micros - int64_t(offset) * 1000000; }
+  bool operator==(const TimeTz&) const = default;
+  std::strong_ordering operator<=>(const TimeTz& o) const {
+    if (auto c = utc() <=> o.utc(); c != 0)
+      return c;
+    return o.offset <=> offset;
+  }
 };
 struct Interval {
   int32_t months = 0;
@@ -437,6 +523,9 @@ inline Time operator+(const Interval& i, Time t) { return t + i; }
 inline Time operator-(Time t, const Interval& i) { return t + (-i); }
 inline Timestamp operator+(Date d, Time t) { return Timestamp(int64_t(d.days) * MICROS_PER_DAY + t.micros); }
 inline Timestamp operator+(Time t, Date d) { return d + t; }
+inline TimeTz operator+(TimeTz t, const Interval& i) { return TimeTz((Time{t.micros} + i).micros, t.offset); }
+inline TimeTz operator+(const Interval& i, TimeTz t) { return t + i; }
+inline TimeTz operator-(TimeTz t, const Interval& i) { return t + (-i); }
 inline Date operator+(Date d, int64_t n) { return Date{int32_t(d.days + n)}; }
 inline Date operator+(int64_t n, Date d) { return d + n; }
 inline Date operator-(Date d, int64_t n) { return Date{int32_t(d.days - n)}; }
@@ -454,6 +543,18 @@ inline Timestamp to_local(TimestampTz t) {
                                   MICROS_PER_SEC);
 }
 inline TimestampTz from_local(Timestamp t) { return TimestampTz(zone_utc(local_zone(), t.micros)); }
+// The session time zone's UTC offset (seconds) at an instant.
+inline int32_t local_offset(TimestampTz t) {
+  return int32_t((to_local(t).micros - t.micros) / MICROS_PER_SEC);
+}
+// DATE + TIMETZ: that local time on that day.
+inline TimestampTz operator+(Date d, TimeTz t) {
+  return TimestampTz(int64_t(d.days) * MICROS_PER_DAY + t.utc());
+}
+inline TimestampTz operator+(TimeTz t, Date d) { return d + t; }
+TimeTz timetz_of(TimestampTz t);
+std::string to_text(TimeTz t);
+bool parse_timetz(std::string_view s, TimeTz& out);
 // Months and days move the wall-clock date (keeping its time of day);
 // microseconds are elapsed time.
 inline TimestampTz operator+(TimestampTz t, const Interval& i) {
@@ -467,7 +568,7 @@ inline TimestampTz operator+(TimestampTz t, const Interval& i) {
 inline TimestampTz operator+(const Interval& i, TimestampTz t) { return t + i; }
 inline TimestampTz operator-(TimestampTz t, const Interval& i) { return t + (-i); }
 // Whole days on the wall clock (from b, keeping its time of day), then
-// elapsed microseconds (as DuckDB / ICU).
+// elapsed microseconds (as ICU).
 Interval operator-(TimestampTz a, TimestampTz b);
 std::string to_text(TimestampTz t);
 bool parse_timestamptz(std::string_view s, TimestampTz& out);
@@ -478,6 +579,12 @@ TimestampTz query_start();
 struct at_zone_f {
   Timestamp operator()(std::string_view z, TimestampTz t) const;
   TimestampTz operator()(std::string_view z, Timestamp t) const;
+  // The same instant of the day in zone `z` (with its offset today).
+  TimeTz operator()(std::string_view z, TimeTz t) const;
+};
+// current_time: the time of day in the session time zone.
+struct current_time_f {
+  TimeTz operator()() const { return timetz_of(query_start()); }
 };
 inline Interval operator-(const Interval& a, const Interval& b) { return a + (-b); }
 inline Interval operator*(const Interval& a, int64_t n) {
@@ -639,6 +746,7 @@ struct date_part_f {
   int64_t operator()(Date d) const { return date_part_of(p, d.days, 0); }
   int64_t operator()(Timestamp t) const { return date_part_of(p, ts_days(t), ts_time(t)); }
   int64_t operator()(Time t) const { return date_part_of(p, 0, t.micros); }
+  int64_t operator()(TimeTz t) const { return date_part_of(p, 0, t.micros); }
   int64_t operator()(const Interval& i) const {
     switch (p) {
     case part::millennium: return i.months / 12000;
@@ -661,6 +769,7 @@ struct epoch_f {
   double operator()(Date d) const { return double(d.days) * 86400.0; }
   double operator()(Timestamp t) const { return double(t.micros) / 1e6; }
   double operator()(Time t) const { return double(t.micros) / 1e6; }
+  double operator()(TimeTz t) const { return double(t.micros) / 1e6; }
   double operator()(const Interval& i) const {
     return (double(i.months) * 30 * 86400 + double(i.days) * 86400) + double(i.micros) / 1e6;
   }
@@ -739,7 +848,7 @@ struct make_ts_us_f {
 struct make_ts_f {
   Timestamp operator()(int64_t y, int64_t m, int64_t d, int64_t h, int64_t mi, double s) const;
 };
-// age(a, b): a - b in years, months, days and time, as PostgreSQL/DuckDB.
+// age(a, b): a - b in years, months, days and time, as in PostgreSQL.
 struct age_f {
   Interval operator()(Timestamp a, Timestamp b) const;
 };
@@ -749,6 +858,12 @@ struct date_sub_months_f {
 };
 struct date_sub_micros_f {
   int64_t operator()(int64_t div, Timestamp a, Timestamp b) const { return (b.micros - a.micros) / div; }
+};
+// time_bucket(width, t, zone), as ICU does: widths below a day
+// bucket elapsed time from 2000-01-03 00:00 in the zone; days and months
+// bucket the zone's wall-clock time.
+struct time_bucket_zone_f {
+  TimestampTz operator()(const Interval& w, TimestampTz t, std::string_view z) const;
 };
 struct time_bucket_f {
   Timestamp operator()(const Interval& w, Timestamp t) const;
@@ -798,6 +913,10 @@ struct tz_part_f {
     int64_t off = zone_offset(local_zone(), floordiv(t.micros, MICROS_PER_SEC));
     return which == 0 ? off : which == 1 ? off / 3600 : off / 60 % 60;
   }
+  int64_t operator()(int64_t which, TimeTz t) const {
+    int64_t off = t.offset;
+    return which == 0 ? off : which == 1 ? off / 3600 : off / 60 % 60;
+  }
 };
 // to_timestamp(seconds since the epoch).
 struct to_timestamp_f {
@@ -845,6 +964,9 @@ template <> struct std::hash<sqlc::Date> {
 template <> struct std::hash<sqlc::Time> {
   size_t operator()(sqlc::Time t) const { return std::hash<int64_t>{}(t.micros); }
 };
+template <> struct std::hash<sqlc::TimeTz> {
+  size_t operator()(sqlc::TimeTz t) const { return std::hash<int64_t>{}(t.micros * 100003 + t.offset); }
+};
 template <> struct std::hash<sqlc::TimestampTz> {
   size_t operator()(sqlc::TimestampTz t) const { return std::hash<int64_t>{}(t.micros); }
 };
@@ -866,6 +988,193 @@ template <int S> struct std::hash<sqlc::Dec<S>> {
 namespace sqlc {
 
 
+// ------------------------------------------------------------ nested types
+//
+// LIST: List<E> (E is std::optional<...>: elements may be NULL). STRUCT:
+// Struct<Names<"a", "b">, A, B>, fields in a tuple. MAP: Map<K, V>, entries
+// in insertion order. Comparisons are lexicographic with NULL members
+// after every value, and NULL members equal to each other.
+
+template <class R> struct res {
+  using type = R;
+};
+template <class T> struct res<std::optional<T>> {
+  using type = T;
+};
+template <class R> using res_t = typename res<R>::type;
+
+template <size_t N> struct Lit {
+  char s[N];
+  constexpr Lit(const char (&a)[N]) {
+    for (size_t i = 0; i < N; ++i)
+      s[i] = a[i];
+  }
+  constexpr std::string_view view() const { return {s, N - 1}; }
+};
+template <Lit... N> struct Names {
+  static constexpr std::array<std::string_view, sizeof...(N)> names{N.view()...};
+};
+
+// ENUM(N...): a value's position; shown (and used as text) by its name.
+template <class N> struct Enum {
+  using names_t = N;
+  uint32_t code = 0;
+  operator std::string_view() const { return N::names[code]; }
+  bool operator==(const Enum&) const = default;
+  auto operator<=>(const Enum&) const = default;
+};
+template <class T> struct is_enum_t : std::false_type {};
+template <class N> struct is_enum_t<Enum<N>> : std::true_type {};
+template <class T> constexpr bool is_enum_v = is_enum_t<std::decay_t<T>>::value;
+template <class N> bool parse_value(std::string_view s, Enum<N>& out) {
+  for (size_t i = 0; i < N::names.size(); ++i)
+    if (N::names[i] == s) {
+      out.code = uint32_t(i);
+      return true;
+    }
+  return false;
+}
+struct enum_code_f {
+  template <class E> uint32_t operator()(const E& e) const { return e.code; }
+};
+
+template <class T> struct List {
+  std::vector<T> v;
+  using value_type = T;
+  size_t size() const { return v.size(); }
+  bool empty() const { return v.empty(); }
+  auto begin() const { return v.begin(); }
+  auto end() const { return v.end(); }
+  const T& operator[](size_t i) const { return v[i]; }
+};
+template <class N, class... T> struct Struct {
+  std::tuple<T...> t;
+  using names = N;
+};
+template <class K, class V> struct Map {
+  std::vector<std::pair<K, V>> v;
+  size_t size() const { return v.size(); }
+  auto begin() const { return v.begin(); }
+  auto end() const { return v.end(); }
+};
+
+template <class T> struct is_list : std::false_type {};
+template <class T> struct is_list<List<T>> : std::true_type {};
+template <class T> struct is_struct : std::false_type {};
+template <class N, class... T> struct is_struct<Struct<N, T...>> : std::true_type {};
+template <class T> struct is_map : std::false_type {};
+template <class K, class V> struct is_map<Map<K, V>> : std::true_type {};
+template <class T>
+constexpr bool is_nested_v = is_list<std::decay_t<T>>::value || is_struct<std::decay_t<T>>::value ||
+                             is_map<std::decay_t<T>>::value;
+
+// Three-way comparison of members: NULL after values, NULL = NULL.
+template <class T> int member_cmp(const T& a, const T& b);
+template <class K, class V> int member_cmp(const std::pair<K, V>& a, const std::pair<K, V>& b);
+template <class T> int list_cmp(const T& a, const T& b) {
+  size_t n = std::min(a.size(), b.size());
+  auto ia = a.begin(), ib = b.begin();
+  for (size_t i = 0; i < n; ++i, ++ia, ++ib)
+    if (int c = member_cmp(*ia, *ib))
+      return c;
+  return a.size() < b.size() ? -1 : a.size() > b.size() ? 1 : 0;
+}
+template <class T> int member_cmp(const T& a, const T& b) {
+  if constexpr (is_opt_v<T>) {
+    if (!a || !b)
+      return !a && !b ? 0 : !a ? 1 : -1;
+    return member_cmp(*a, *b);
+  } else if constexpr (is_list<T>::value || is_map<T>::value) {
+    return list_cmp(a, b);
+  } else if constexpr (is_struct<T>::value) {
+    int c = 0;
+    std::apply(
+        [&](const auto&... x) {
+          std::apply([&](const auto&... y) { ((c = c ? c : member_cmp(x, y)), ...); }, b.t);
+        },
+        a.t);
+    return c;
+  } else {
+    return a < b ? -1 : b < a ? 1 : 0;
+  }
+}
+template <class K, class V> int member_cmp(const std::pair<K, V>& a, const std::pair<K, V>& b) {
+  if (int c = member_cmp(a.first, b.first))
+    return c;
+  return member_cmp(a.second, b.second);
+}
+#define SQLC_COMMA ,
+#define SQLC_NESTED_OPS(TPL, T)                                                                    \
+  TPL bool operator==(const T& a, const T& b) { return member_cmp(a, b) == 0; }                   \
+  TPL bool operator!=(const T& a, const T& b) { return member_cmp(a, b) != 0; }                   \
+  TPL bool operator<(const T& a, const T& b) { return member_cmp(a, b) < 0; }                     \
+  TPL bool operator<=(const T& a, const T& b) { return member_cmp(a, b) <= 0; }                   \
+  TPL bool operator>(const T& a, const T& b) { return member_cmp(a, b) > 0; }                     \
+  TPL bool operator>=(const T& a, const T& b) { return member_cmp(a, b) >= 0; }
+SQLC_NESTED_OPS(template <class E>, List<E>)
+SQLC_NESTED_OPS(template <class K SQLC_COMMA class V>, Map<K SQLC_COMMA V>)
+SQLC_NESTED_OPS(template <class N SQLC_COMMA class... F>, Struct<N SQLC_COMMA F...>)
+
+// The text of nested values: `[1, NULL]`, `{'a': x}`, `{k=v}`; a
+// string member is quoted ('...', with \' and \\) if it is empty, has
+// surrounding spaces, is "NULL" or contains one of ,:=[]{}()'"\ .
+void nested_str(std::string& o, std::string_view s, bool always);
+template <class T> void put_nested(std::string& o, const T& x);
+template <class T>
+  requires(is_nested_v<T>)
+std::string to_text(const T& x) {
+  std::string o;
+  put_nested(o, x);
+  return o;
+}
+template <class T> void put_nested(std::string& o, const T& x) {
+  if constexpr (is_opt_v<T>) {
+    if (x)
+      put_nested(o, *x);
+    else
+      o += "NULL";
+  } else if constexpr (std::is_convertible_v<T, std::string_view>) {
+    nested_str(o, std::string_view(x), false);
+  } else if constexpr (is_list<T>::value) {
+    o += '[';
+    bool first = true;
+    for (const auto& e : x) {
+      if (!first)
+        o += ", ";
+      first = false;
+      put_nested(o, e);
+    }
+    o += ']';
+  } else if constexpr (is_map<T>::value) {
+    o += '{';
+    bool first = true;
+    for (const auto& [k, v] : x) {
+      if (!first)
+        o += ", ";
+      first = false;
+      put_nested(o, k);
+      o += '=';
+      put_nested(o, v);
+    }
+    o += '}';
+  } else if constexpr (is_struct<T>::value) {
+    o += '{';
+    size_t i = 0;
+    std::apply(
+        [&](const auto&... f) {
+          ((o += (i ? ", " : ""), nested_str(o, T::names::names[i], true), o += ": ", put_nested(o, f),
+            ++i),
+           ...);
+        },
+        x.t);
+    o += '}';
+  } else {
+    // Quoted like strings when needed (times and timestamps contain ':').
+    nested_str(o, to_text(x), false);
+  }
+}
+
+template <class T, class X> T nested_cast(const X& x);
 // Converts a value into the storage type R (used whenever a value is stored).
 template <class R, class X> inline R conv(const X& x) {
   if constexpr (std::is_same_v<std::decay_t<X>, std::nullopt_t>) {
@@ -883,6 +1192,8 @@ template <class R, class X> inline R conv(const X& x) {
     static_assert(!is_opt_v<X>, "nullable value stored in non-null slot");
     if constexpr (std::is_same_v<R, std::string>)
       return std::string(x);
+    else if constexpr (is_nested_v<R> && !std::is_same_v<R, std::decay_t<X>>)
+      return nested_cast<R>(x);
     else
       return static_cast<R>(x);
   }
@@ -976,6 +1287,8 @@ template <class T> inline bool parse_value(std::string_view s, T& out) {
     return parse_timestamptz(s, out);
   else if constexpr (std::is_same_v<T, Time>)
     return parse_time(s, out);
+  else if constexpr (std::is_same_v<T, TimeTz>)
+    return parse_timetz(s, out);
   else if constexpr (std::is_same_v<T, Interval>)
     return parse_interval(s, out);
   else
@@ -999,9 +1312,25 @@ template <class T> inline std::string type_name() {
     return "TIMESTAMP WITH TIME ZONE";
   else if constexpr (std::is_same_v<T, Time>)
     return "TIME";
+  else if constexpr (std::is_same_v<T, TimeTz>)
+    return "TIME WITH TIME ZONE";
   else if constexpr (std::is_same_v<T, Interval>)
     return "INTERVAL";
-  else
+  else if constexpr (is_enum_v<T>) {
+    std::string s = "ENUM(";
+    for (size_t i = 0; i < T::names_t::names.size(); ++i) {
+      if (i)
+        s += ", ";
+      s += '\'';
+      for (char c : T::names_t::names[i]) {
+        s += c;
+        if (c == '\'')
+          s += c;
+      }
+      s += '\'';
+    }
+    return s + ")";
+  } else
     return "DECIMAL";
 }
 
@@ -1014,10 +1343,55 @@ template <class T> inline std::string type_name() {
       fail(msg);                                                               \
   } while (0)
 
-template <class T, bool Try = false> struct cast_f {
+template <class T, bool Try = false> struct cast_f;
+template <int W, int S, bool Try = false> struct cast_dec_f;
+// A member converted to type U (NULL stays NULL).
+template <class U, class X> U member_cast(const X& x) {
+  if constexpr (std::is_same_v<std::decay_t<X>, std::nullopt_t>) {
+    return U{};
+  } else if constexpr (is_opt_v<U>) {
+    if constexpr (is_opt_v<X>) {
+      if (!x)
+        return U{};
+      return U{member_cast<typename is_opt<U>::inner>(*x)};
+    } else {
+      return U{member_cast<typename is_opt<U>::inner>(x)};
+    }
+  } else if constexpr (std::is_same_v<std::decay_t<X>, U>) {
+    return x;
+  } else if constexpr (is_dec_v<U>) {
+    return cast_dec_f<38, dec_scale<U>(), false>{}(x);
+  } else {
+    return cast_f<U>{}(x);
+  }
+}
+template <class T, class X> T nested_cast(const X& x) {
+  T out{};
+  if constexpr (is_list<T>::value && is_list<X>::value) {
+    out.v.reserve(x.size());
+    for (const auto& e : x)
+      out.v.push_back(member_cast<typename T::value_type>(e));
+  } else if constexpr (is_map<T>::value && is_map<X>::value) {
+    using P = typename decltype(out.v)::value_type;
+    for (const auto& [k, v] : x)
+      out.v.emplace_back(member_cast<typename P::first_type>(k), member_cast<typename P::second_type>(v));
+  } else if constexpr (is_struct<T>::value && is_struct<X>::value) {
+    static_assert(std::tuple_size_v<decltype(out.t)> == std::tuple_size_v<decltype(x.t)>);
+    [&]<size_t... I>(std::index_sequence<I...>) {
+      ((std::get<I>(out.t) = member_cast<std::tuple_element_t<I, decltype(out.t)>>(std::get<I>(x.t))), ...);
+    }(std::make_index_sequence<std::tuple_size_v<decltype(out.t)>>{});
+  } else {
+    static_assert(sizeof(T) == 0, "unsupported nested cast");
+  }
+  return out;
+}
+
+template <class T, bool Try> struct cast_f {
   using Ret = std::conditional_t<Try, std::optional<T>, T>;
   template <class X> Ret operator()(const X& x) const {
-    if constexpr (std::is_same_v<T, std::string>) {
+    if constexpr (is_nested_v<T>) {
+      return nested_cast<T>(x);
+    } else if constexpr (std::is_same_v<T, std::string>) {
       if constexpr (std::is_convertible_v<X, std::string_view>)
         return std::string(std::string_view(x));
       else
@@ -1048,8 +1422,17 @@ template <class T, bool Try = false> struct cast_f {
       return Date{int32_t(ts_days(to_local(x)))};
     } else if constexpr (std::is_same_v<T, Time> && std::is_same_v<X, Timestamp>) {
       return Time{ts_time(x)};
+    } else if constexpr (std::is_same_v<T, Time> && std::is_same_v<X, TimeTz>) {
+      return Time{x.micros};
+    } else if constexpr (std::is_same_v<T, TimeTz> && std::is_same_v<X, Time>) {
+      // In the session time zone, with today's offset.
+      return TimeTz(x.micros, local_offset(query_start()));
+    } else if constexpr (std::is_same_v<T, TimeTz> && std::is_same_v<X, Timestamp>) {
+      return TimeTz(ts_time(x), 0);
+    } else if constexpr (std::is_same_v<T, TimeTz> && std::is_same_v<X, TimestampTz>) {
+      return timetz_of(x);
     } else if constexpr (is_int_v<T> && std::is_floating_point_v<X>) {
-      // DOUBLE -> integer rounds half to even, like DuckDB.
+      // DOUBLE -> integer rounds half to even.
       double r = std::nearbyint(x);
       bool ok = r >= double(int_min<T>()) &&
                 r < -2.0 * double(int_min<T>()) + double(int_min<T>() == 0);
@@ -1080,7 +1463,7 @@ template <class T, class X> inline std::optional<T> try_cast(const X& x) {
   return cast_f<T, true>{}(val(x));
 }
 // CAST(x AS DECIMAL(W, S))
-template <int W, int S, bool Try = false> struct cast_dec_f {
+template <int W, int S, bool Try> struct cast_dec_f {
   using Ret = std::conditional_t<Try, std::optional<Dec<S>>, Dec<S>>;
   template <class X> Ret operator()(const X& x) const {
     __int128 v;
@@ -1131,7 +1514,7 @@ template <int W, int S, class X> inline std::optional<Dec<S>> try_cast_dec(const
     return lift(name##_f{}, a, b);                                             \
   }
 
-// Integer arithmetic raises an error on overflow, like DuckDB.
+// Integer arithmetic raises an error on overflow.
 #define SQLC_ARITH(name, op, builtin, what)                                    \
   struct name##_f {                                                            \
     template <class A, class B>                                                \
@@ -1156,7 +1539,7 @@ SQLC_ARITH(sub, -, __builtin_sub_overflow, "subtraction")
 SQLC_ARITH(mul, *, __builtin_mul_overflow, "multiplication")
 
 // Accumulation for SUM/AVG: integers accumulate in 128 bits (SUM of an
-// integer type is a HUGEINT, as in DuckDB).
+// integer type is a HUGEINT).
 template <class T> struct sum_acc {
   using type = std::conditional_t<is_int_v<T>, __int128, T>;
 };
@@ -1174,7 +1557,7 @@ template <class T, class V> inline void acc_add(T& acc, const V& v) {
     acc += double(v);
   }
 }
-// AVG: exact sums divided in long double, as in DuckDB.
+// AVG: exact sums divided in long double.
 template <class T> inline double avg_out(const T& acc, int64_t n) {
   if constexpr (std::is_same_v<T, __int128>)
     return double((long double)acc / (long double)n);
@@ -1322,7 +1705,7 @@ template <class... A> inline std::string concat_all(const A&... a) {
   return r;
 }
 
-// UPPER / LOWER with DuckDB's (simple, one-to-one) Unicode case mapping.
+// UPPER / LOWER with simple (one-to-one) Unicode case mapping.
 std::string case_map(std::string_view s, bool upper);
 struct upper_f {
   std::string operator()(std::string_view s) const { return case_map(s, true); }
@@ -1345,8 +1728,41 @@ struct coll_noaccent_f {
 struct coll_both_f {
   std::string operator()(std::string_view s) const { return case_map(strip_accents(s), false); }
 };
+// The key of an ICU collation (COLLATE en_us, ...): the system ICU's sort
+// key, bytes in the collation's order (libicu, loaded when needed).
+struct coll_icu_f {
+  std::string operator()(std::string_view s, std::string_view locale) const;
+};
+// COLLATE NFC's key: the string in Unicode normalization form C (ICU).
+struct coll_nfc_f {
+  std::string operator()(std::string_view s) const;
+};
 // UTF-8 helpers: strings are byte strings, functions count code points.
 inline bool utf8_cont(char c) { return ((unsigned char)c & 0xC0) == 0x80; }
+// Whether bytes are valid UTF-8 (no overlongs, surrogates or code points
+// past U+10FFFF).
+inline bool utf8_valid(std::string_view s) {
+  const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data());
+  const unsigned char* e = p + s.size();
+  while (p < e) {
+    unsigned c = *p++;
+    if (c < 0x80)
+      continue;
+    int n = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC2 ? 1 : -1;
+    if (n < 0 || c > 0xF4 || e - p < n)
+      return false;
+    uint32_t cp = c & (0x3F >> n);
+    for (int k = 0; k < n; ++k) {
+      if ((p[k] & 0xC0) != 0x80)
+        return false;
+      cp = cp << 6 | (p[k] & 0x3F);
+    }
+    if ((n == 2 && cp < 0x800) || (n == 3 && (cp < 0x10000 || cp > 0x10FFFF)) || (cp >= 0xD800 && cp <= 0xDFFF))
+      return false;
+    p += n;
+  }
+  return true;
+}
 inline int64_t utf8_len(std::string_view s) {
   int64_t n = 0;
   for (char c : s)
@@ -1382,7 +1798,7 @@ struct replace_f {
                          std::string_view to) const;
 };
 // SUBSTR(s, start [, len]): 1-based start in code points; a negative start
-// counts from the end (DuckDB semantics).
+// counts from the end.
 struct substr_f {
   std::string operator()(std::string_view s, int64_t start) const {
     return (*this)(s, start, INT64_MAX / 2);
@@ -1669,7 +2085,7 @@ template <class R, bool Greatest, class... A> inline R extreme(const A&... a) {
   (one(a), ...);
   return r;
 }
-// hash(...), as DuckDB computes it: each value's hash (by its storage
+// hash(...): each value's hash (by its storage
 // type: up to 32 bits widened to uint32, NULL a constant), combined left
 // to right. hash_dec<W> hashes a DECIMAL stored in W bits.
 inline uint64_t duck_murmur(uint64_t x) {
@@ -1701,6 +2117,22 @@ constexpr uint64_t DUCK_NULL_HASH = 0xbf58476d1ce4e5b9ULL;
 template <class R, class T> inline R hash_val(const T& x) {
   if constexpr (is_opt_v<T>) {
     return x ? hash_val<R>(*x) : R(DUCK_NULL_HASH);
+  } else if constexpr (is_nested_v<T>) {
+    // Members combined (not DuckDB's exact value for nested types).
+    uint64_t h = 0x2d358dccaa6c78a5ULL;
+    auto mix = [&](uint64_t v) { h = duck_murmur(h ^ v) * 0x9e3779b97f4a7c15ULL; };
+    if constexpr (is_struct<T>::value) {
+      std::apply([&](const auto&... f) { (mix(uint64_t(hash_val<R>(f))), ...); }, x.t);
+    } else if constexpr (is_map<T>::value) {
+      for (const auto& [k, v] : x) {
+        mix(uint64_t(hash_val<R>(k)));
+        mix(uint64_t(hash_val<R>(v)));
+      }
+    } else {
+      for (const auto& e : x)
+        mix(uint64_t(hash_val<R>(e)));
+    }
+    return R(h);
   } else if constexpr (std::is_same_v<T, bool>) {
     return duck_murmur(uint32_t(x));
   } else if constexpr (is_int_v<T>) {
@@ -1723,6 +2155,11 @@ template <class R, class T> inline R hash_val(const T& x) {
   } else if constexpr (std::is_same_v<T, Timestamp> || std::is_same_v<T, TimestampTz> ||
                        std::is_same_v<T, Time>) {
     return duck_murmur(uint64_t(x.micros));
+  } else if constexpr (is_enum_v<T>) {
+    return duck_murmur(uint64_t(x.code));
+  } else if constexpr (std::is_same_v<T, TimeTz>) {
+    // DuckDB's dtime_tz_t bits: the time, then the encoded offset.
+    return duck_murmur((uint64_t(x.micros) << 24) | uint64_t(57599 - x.offset));
   } else if constexpr (std::is_same_v<T, Interval>) {
     auto [m, d, us] = x.norm();
     return duck_murmur(uint64_t(m)) ^ duck_murmur(uint64_t(d)) ^ duck_murmur(uint64_t(us));
@@ -1847,6 +2284,46 @@ struct jaro_winkler_similarity_f {
 struct md5_f {
   std::string operator()(std::string_view s) const;
 };
+// BLOB (bytes held in a string). Its text: printable ASCII but ' " and \
+// as is, other bytes as \xHH.
+std::string blob_text(std::string_view b);
+// Text with \xHH escapes to bytes; false if invalid (non-ASCII, a bad escape).
+bool blob_parse(std::string_view s, std::string& out, std::string* err = nullptr);
+struct blob_text_f {
+  std::string operator()(std::string_view b) const { return blob_text(b); }
+};
+struct blob_parse_f {
+  std::string operator()(std::string_view s) const;
+};
+struct try_blob_parse_f {
+  std::optional<std::string> operator()(std::string_view s) const {
+    std::string out;
+    if (!blob_parse(s, out))
+      return std::nullopt;
+    return out;
+  }
+};
+struct octet_length_f {
+  int64_t operator()(std::string_view b) const { return int64_t(b.size()); }
+};
+struct blob_encode_f {
+  std::string operator()(std::string_view s) const { return std::string(s); }
+};
+struct blob_decode_f {
+  std::string operator()(std::string_view b) const;
+};
+struct blob_hex_f {
+  std::string operator()(std::string_view b) const;
+};
+struct unhex_f {
+  std::string operator()(std::string_view s) const;
+};
+struct to_base64_f {
+  std::string operator()(std::string_view b) const;
+};
+struct from_base64_f {
+  std::string operator()(std::string_view s) const;
+};
 struct sha1_f {
   std::string operator()(std::string_view s) const;
 };
@@ -1931,7 +2408,7 @@ struct printf_f {
   }
 };
 
-// Regular expressions (std::regex, ECMAScript syntax, close to DuckDB's RE2
+// Regular expressions (std::regex, ECMAScript syntax, close to RE2
 // for common patterns). Each call site owns a cache, so a constant pattern
 // is compiled once.
 struct RegexCache {
@@ -2003,6 +2480,35 @@ struct Hash {
     return h;
   }
 };
+
+template <class T> size_t nested_hash(const T& x) {
+  size_t h = 0x9e3779b97f4a7c15ULL;
+  if constexpr (is_struct<T>::value) {
+    std::apply([&](const auto&... f) { ((h = (h ^ Hash::one(f)) * 0x100000001b3ULL), ...); }, x.t);
+  } else {
+    for (const auto& e : x) {
+      if constexpr (is_map<T>::value)
+        h = ((h ^ Hash::one(e.first)) * 0x100000001b3ULL ^ Hash::one(e.second)) * 0x100000001b3ULL;
+      else
+        h = (h ^ Hash::one(e)) * 0x100000001b3ULL;
+    }
+  }
+  return h;
+}
+} // namespace sqlc
+template <class E> struct std::hash<sqlc::List<E>> {
+  size_t operator()(const sqlc::List<E>& x) const { return sqlc::nested_hash(x); }
+};
+template <class K, class V> struct std::hash<sqlc::Map<K, V>> {
+  size_t operator()(const sqlc::Map<K, V>& x) const { return sqlc::nested_hash(x); }
+};
+template <class N, class... F> struct std::hash<sqlc::Struct<N, F...>> {
+  size_t operator()(const sqlc::Struct<N, F...>& x) const { return sqlc::nested_hash(x); }
+};
+template <class N> struct std::hash<sqlc::Enum<N>> {
+  size_t operator()(sqlc::Enum<N> x) const { return std::hash<uint32_t>{}(x.code); }
+};
+namespace sqlc {
 
 // ------------------------------------------------------------ hash tables
 //
@@ -3394,9 +3900,70 @@ inline int cmp(const A& a, const B& b, bool desc, bool nulls_first) {
 
 // ----------------------------------------------------------------- CSV reader
 
+// The files of glob patterns (`*`, `?`, `[..]`, `**`), sorted; a pattern
+// that matches nothing is an error, a path without wildcards is kept.
+std::vector<std::string> expand_glob(std::string_view pattern);
+std::vector<std::string> source_files(std::initializer_list<const char*> patterns);
+// A file to open: the path itself, or for a URL (http, https, s3, gs) a
+// copy downloaded with the curl program into memory (once per run).
+// Also decompresses a gzip or zstd file (by its extension, or as
+// `compression` says: "gzip", "zstd", "none"), into memory.
+const std::string& local_file(const std::string& f, const char* compression = "auto");
+// The rows of `sql` run by DuckDB on the database file `db` (read-only),
+// as a temporary Parquet file (removed when the program ends); DuckDB's
+// library is loaded when needed (SQLC_LIBDUCKDB names it).
+const std::string& duckdb_export(const char* db, const char* sql);
+// The raw (percent-decoded) value of Hive partition `key` (a `key=value`
+// directory) in `path`; nullopt if absent or __HIVE_DEFAULT_PARTITION__.
+std::optional<std::string> hive_raw(std::string_view path, std::string_view key);
+template <class T> T hive_value(std::string_view path, std::string_view key) {
+  std::optional<std::string> raw = hive_raw(path, key);
+  if (!raw) {
+    if constexpr (is_opt_v<T>)
+      return T{};
+    else
+      fail(std::string(path) + ": no Hive partition \"" + std::string(key) + "\"");
+  }
+  unopt_t<T> v{};
+  if constexpr (std::is_same_v<unopt_t<T>, std::string>) {
+    v = std::move(*raw);
+  } else if (!parse_value(*raw, v)) {
+    fail(std::string(path) + ": Hive partition value \"" + *raw + "\" of \"" + std::string(key) +
+         "\" does not match its type");
+  }
+  return T{std::move(v)};
+}
+// The decompressed contents of `path` ("gzip" or "zstd") in an anonymous
+// file; returns its path.
+std::string decompress_file(const std::string& path, const std::string& kind);
+// The compression of a path by its extension: "gzip", "zstd" or "".
+std::string_view compression_of(std::string_view path);
+// An anonymous file in memory (or an unlinked temporary file), and a path
+// that opens it for the rest of the run.
+int anon_file(const char* name);
+std::string fd_path(int fd);
+// A sheet of an Excel workbook as CSV text (in an anonymous file; returns
+// its path): columns c0..c1 (0-based) of rows r0.. (to r1 if not 0, or to
+// the first empty row), with a header line. `types` has a letter per
+// column: N (DOUBLE), V (VARCHAR), B (BOOLEAN), D (DATE), T (TIMESTAMP),
+// saying how numbers are written (dates are Excel serial numbers).
+std::string xlsx_csv(const char* path, const char* sheet, uint32_t c0, uint32_t c1, uint32_t r0,
+                     uint32_t r1, bool stop_at_empty, const char* types);
+
+// read_csv options.
+struct CsvOpts {
+  char delim = ',';
+  char quote = '"';
+  char escape = '"';
+  bool header = true;
+  size_t skip = 0;   // lines before the header
+  char comment = 0;  // lines starting with it are skipped
+  std::vector<std::string_view> nulls; // values read as NULL (besides "")
+};
+
 class CsvReader {
 public:
-  explicit CsvReader(const char* path);
+  explicit CsvReader(const char* path, CsvOpts opts = {});
   // Part `part` of `base` (after base.split()): reads the records starting
   // in that part. Shares base's data.
   CsvReader(CsvReader& base, size_t part);
@@ -3414,6 +3981,12 @@ public:
   // Index of a header column; fails if it does not exist. Only the columns
   // up to the last one asked for are split out of each record.
   size_t column(std::string_view name);
+  bool has_column(std::string_view name) const;
+  // The column at position i (no header, or `columns=`).
+  size_t column_at(size_t i, const char*) {
+    want_ = std::max(want_, i + 1);
+    return i;
+  }
 
   // About how many records are left (from the bytes left and the length
   // of the next lines), to size buffers.
@@ -3427,7 +4000,7 @@ public:
       missing(col);
     std::string_view s = fields_[i];
     if constexpr (is_opt<T>::value) {
-      if (s.empty())
+      if (s.empty() || is_null_str(s))
         return T{};
       return T{parse<typename is_opt<T>::inner>(s, col)};
     } else {
@@ -3437,6 +4010,12 @@ public:
 
 private:
   bool next_fast();
+  bool is_null_str(std::string_view s) const {
+    for (std::string_view n : opts_.nulls)
+      if (s == n)
+        return true;
+    return false;
+  }
   size_t line() const;
   [[noreturn]] void invalid(std::string_view s, const char* col) const;
   [[noreturn]] void missing(const char* col) const;
@@ -3453,6 +4032,7 @@ private:
   }
 
   std::string path_;
+  CsvOpts opts_;
   // Parts (in the base reader): start of each, and where each part's last
   // record ended.
   std::vector<size_t> starts_;
@@ -3517,7 +4097,8 @@ public:
   void field(const std::string& v) { field(std::string_view(v)); }
   template <class T>
     requires(is_dec_v<T> || std::is_same_v<T, Date> || std::is_same_v<T, Timestamp> ||
-             std::is_same_v<T, TimestampTz> || std::is_same_v<T, Time> || std::is_same_v<T, Interval>)
+             std::is_same_v<T, TimestampTz> || std::is_same_v<T, Time> || std::is_same_v<T, TimeTz> ||
+             std::is_same_v<T, Interval>)
   void field(const T& v) {
     put_raw(to_text(v));
   }
@@ -3528,6 +4109,11 @@ public:
       room(1);
       *p_++ = ',';
     }
+  }
+  template <class T>
+    requires(is_nested_v<T>)
+  void field(const T& v) {
+    field(std::string_view(to_text(v)));
   }
   void end() {
     // A lone NULL would be a blank line, which readers skip: quote it.
@@ -3597,6 +4183,12 @@ struct Column {
   int32_t scale = 0;
   bool optional = false;
   bool nested = false;
+  // A leaf of a nested column: its maximum levels, and the levels of the
+  // current row group (values are then dense: only the non-NULL ones).
+  int16_t max_def = 0, max_rep = 0;
+  std::vector<uint8_t> defs, reps;
+  // A nested top-level column: its index in the reader's nests_.
+  int32_t nest = -1;
   // Decoded values of the current row group: numbers (FLOAT and DOUBLE as
   // double bits, INT96 as microseconds) or bytes, plus validity.
   std::vector<int64_t> num;
@@ -3642,7 +4234,837 @@ inline __int128 be_int(std::string_view s) {
   return __int128(v);
 }
 std::string uuid_text(std::string_view raw);
+
+// A node of a nested column's schema, normalized (LIST and MAP
+// backward-compatibility rules applied).
+struct Node {
+  enum Kind : uint8_t { Leaf, List, Struct, Map } kind = Leaf;
+  bool opt = false; // OPTIONAL: may be NULL
+  int16_t def = 0;  // definition level when present
+  int16_t rdef = 0; // LIST/MAP: definition level when it has an element
+  int16_t rep = 0;  // LIST/MAP: repetition level of its later elements
+  uint32_t leaf0 = 0, nleaf = 0; // its leaves (in the column's leaf order)
+  std::vector<Node> kids; // LIST: element; MAP: key[, value]; STRUCT: fields
+};
 } // namespace pq
+
+// ------------------------------------------------------------------ JSON
+
+// The JSON type is JSON text in a std::string. These functions read
+// it as yyjson (in DuckDB) does: trailing commas and NaN/Infinity are
+// allowed, numbers out of range are kept as written.
+namespace json {
+inline const char* ws(const char* p, const char* e) {
+  while (p < e && (*p == ' ' || *p == '\n' || *p == '\t' || *p == '\r'))
+    ++p;
+  return p;
+}
+// The number or literal token at p; p moves past it.
+inline std::string_view token(const char*& p, const char* e) {
+  const char* s = p;
+  while (p < e && !(*p == ',' || *p == ']' || *p == '}' || *p == ':' || *p == ' ' || *p == '\n' ||
+                    *p == '\t' || *p == '\r'))
+    ++p;
+  return {s, size_t(p - s)};
+}
+// The end of the value at p (nullptr if it is malformed); not validating.
+const char* skip(const char* p, const char* e);
+// The string at p (unescaped); p moves past it.
+std::string str(const char*& p, const char* e);
+// Appends s as a JSON string ("...", escaped).
+void put_string(std::string& out, std::string_view s);
+// A double as written in JSON: 0.1, 100.0, 1e21, NaN, Infinity.
+std::string fmt_double(double v);
+// The value at p as compact JSON text; p moves past.
+std::string raw(const char*& p, const char* e);
+// The byte offset of the first error in s, or npos if it is one value.
+size_t invalid_at(std::string_view s);
+inline bool valid(std::string_view s) { return invalid_at(s) == std::string_view::npos; }
+// s without surrounding whitespace; fails if it is not one JSON value.
+std::string_view check(std::string_view s);
+std::string minify(std::string_view v);
+std::string pretty(std::string_view v);
+// json_type: OBJECT ARRAY VARCHAR BOOLEAN NULL UBIGINT BIGINT DOUBLE.
+const char* type_of(std::string_view v);
+
+struct Seg {
+  enum Kind : uint8_t { Key, Index, FromEnd, AnyKey, AnyIndex, Pointer, Descend } k;
+  std::string key;
+  int64_t i = 0;
+};
+struct Path {
+  std::vector<Seg> segs;
+  // Wildcards: it selects a list of values.
+  bool multi = false;
+};
+// `$.a.b[0]` (JSONPath), `/a/0` (JSON Pointer), or a key.
+Path parse_path(std::string_view p);
+// The path of the last call per thread (paths are mostly constants).
+const Path& cached_path(std::string_view p);
+// Appends the values at segs[from..] of v (trimmed views into v).
+void select(std::string_view v, const std::vector<Seg>& segs, size_t from,
+            std::vector<std::string_view>& out);
+std::optional<std::string_view> find(std::string_view doc, const Path& p);
+std::optional<std::string_view> find_index(std::string_view doc, int64_t i);
+// The text a JSON value has as a VARCHAR (->>): strings unquoted, null NULL.
+std::optional<std::string> as_text(std::string_view v);
+bool contains(std::string_view hay, std::string_view needle);
+std::string merge_patch(std::string_view a, std::string_view b);
+
+// Per node of a type (pre-order), as in JsonReader::column.
+template <class T> constexpr size_t node_count() {
+  using U = unopt_t<T>;
+  if constexpr (is_list<U>::value) {
+    return 1 + node_count<typename U::value_type>();
+  } else if constexpr (is_map<U>::value) {
+    using P = typename decltype(U::v)::value_type;
+    return 1 + node_count<typename P::first_type>() + node_count<typename P::second_type>();
+  } else if constexpr (is_struct<U>::value) {
+    return []<class... F>(std::tuple<F...>*) { return (size_t(1) + ... + node_count<F>()); }(
+        static_cast<decltype(U::t)*>(nullptr));
+  } else {
+    return 1;
+  }
+}
+
+// The value at p as T; p moves past it. `nodes`: per node, 'j' if it holds
+// JSON text. `bad(what)` reports an error and does not return.
+// The formats that digits in `nodes` name (set by JsonReader).
+inline thread_local const std::vector<std::string>* strp_fmts = nullptr;
+// A DATE or TIMESTAMP read with a strptime format (an offset read by %z
+// gives UTC).
+template <class T> bool strp_read(std::string_view s, const std::string& f, T& out) {
+  Timestamp t;
+  StrpZone z;
+  if (!strptime_parse(s, f, t, &z))
+    return false;
+  if (z.has_off)
+    t = Timestamp(t.micros - z.off * MICROS_PER_SEC);
+  if constexpr (std::is_same_v<T, Date>)
+    out = Date{int32_t(ts_days(t))};
+  else if constexpr (std::is_same_v<T, Timestamp>)
+    out = t;
+  else
+    out = z.has_off ? TimestampTz(t.micros) : from_local(t);
+  return true;
+}
+template <class T, class Bad> T get(const char*& p, const char* e, const char* nodes, const Bad& bad) {
+  p = ws(p, e);
+  if (p >= e)
+    bad("unexpected end of the JSON text");
+  const bool null = *p == 'n';
+  if constexpr (is_opt_v<T>) {
+    if (null) {
+      token(p, e);
+      return T{};
+    }
+    return T{get<typename is_opt<T>::inner>(p, e, nodes, bad)};
+  } else {
+    if (null)
+      bad("unexpected null");
+    const bool js = *nodes == 'j';
+    const char* next = nodes[0] ? nodes + 1 : nodes;
+    if constexpr (is_list<T>::value) {
+      if (*p != '[')
+        bad("expected a JSON array");
+      T out;
+      p = ws(p + 1, e);
+      if (p < e && *p == ']') {
+        ++p;
+        return out;
+      }
+      for (;;) {
+        out.v.push_back(get<typename T::value_type>(p, e, next, bad));
+        p = ws(p, e);
+        if (p < e && *p == ',') {
+          p = ws(p + 1, e);
+          if (p < e && *p == ']') {
+            ++p;
+            return out;
+          }
+        } else if (p < e && *p == ']') {
+          ++p;
+          return out;
+        } else {
+          bad("expected , or ] in a JSON array");
+        }
+      }
+    } else if constexpr (is_map<T>::value || is_struct<T>::value) {
+      if (*p != '{')
+        bad("expected a JSON object");
+      T out;
+      p = ws(p + 1, e);
+      if (p < e && *p == '}') {
+        ++p;
+        return out;
+      }
+      for (;;) {
+        p = ws(p, e);
+        if (p >= e || *p != '"')
+          bad("expected a key in a JSON object");
+        std::string k = str(p, e);
+        p = ws(p, e);
+        if (p >= e || *p != ':')
+          bad("expected : in a JSON object");
+        ++p;
+        if constexpr (is_map<T>::value) {
+          using P = typename decltype(out.v)::value_type;
+          typename P::first_type key{};
+          if constexpr (std::is_same_v<typename P::first_type, std::string>)
+            key = std::move(k);
+          else if (!parse_value(k, key))
+            bad("invalid MAP key");
+          auto v = get<typename P::second_type>(p, e, next + node_count<typename P::first_type>(), bad);
+          out.v.emplace_back(std::move(key), std::move(v));
+        } else {
+          constexpr size_t N = std::tuple_size_v<decltype(out.t)>;
+          bool found = false;
+          [&]<size_t... I>(std::index_sequence<I...>) {
+            size_t off = 0;
+            (
+                [&] {
+                  using F = std::tuple_element_t<I, decltype(out.t)>;
+                  if (!found && T::names::names[I] == k) {
+                    std::get<I>(out.t) = get<F>(p, e, next + off, bad);
+                    found = true;
+                  }
+                  off += node_count<F>();
+                }(),
+                ...);
+          }(std::make_index_sequence<N>{});
+          if (!found) {
+            const char* q = skip(p, e);
+            if (!q)
+              bad("invalid JSON");
+            p = q;
+          }
+        }
+        p = ws(p, e);
+        if (p < e && *p == ',') {
+          p = ws(p + 1, e);
+          if (p < e && *p == '}') {
+            ++p;
+            return out;
+          }
+        } else if (p < e && *p == '}') {
+          ++p;
+          return out;
+        } else {
+          bad("expected , or } in a JSON object");
+        }
+      }
+    } else if constexpr (std::is_same_v<T, std::string>) {
+      if (js || *p != '"')
+        return raw(p, e);
+      return str(p, e);
+    } else {
+      T out{};
+      bool ok;
+      if (*p == '"') {
+        std::string s = str(p, e);
+        if constexpr (std::is_same_v<T, Date> || std::is_same_v<T, Timestamp> || std::is_same_v<T, TimestampTz>) {
+          if (*nodes >= '0' && *nodes <= '9' && strp_fmts && size_t(*nodes - '0') < strp_fmts->size()) {
+            if (!strp_read(s, (*strp_fmts)[*nodes - '0'], out))
+              bad(("could not parse \"" + s + "\" with format \"" + (*strp_fmts)[*nodes - '0'] + "\"").c_str());
+            return out;
+          }
+        }
+        ok = parse_value(s, out);
+      } else {
+        std::string_view t = token(p, e);
+        if constexpr (std::is_same_v<T, double>) {
+          ok = parse_value(t, out);
+          if (!ok && !t.empty() && (t[0] == '-' || (t[0] >= '0' && t[0] <= '9'))) {
+            // Out of range: an infinity.
+            out = std::strtod(std::string(t).c_str(), nullptr);
+            ok = true;
+          }
+        } else {
+          ok = parse_value(t, out);
+          if constexpr (is_dec_v<T> || is_int_v<T>) {
+            // Exponent notation (1e3): through a double.
+            if (!ok && t.find_first_of("eE") != std::string_view::npos) {
+              char* end = nullptr;
+              const std::string ts(t);
+              const double d = std::strtod(ts.c_str(), &end);
+              if (end == ts.c_str() + ts.size()) {
+                if constexpr (is_dec_v<T>)
+                  out = cast_dec_f<38, dec_scale<T>(), false>{}(d);
+                else
+                  out = cast_f<T>{}(d);
+                ok = true;
+              }
+            }
+          }
+        }
+      }
+      if (!ok)
+        bad("a JSON value does not match the type");
+      return out;
+    }
+  }
+}
+
+// Appends v as JSON (to_json); `nodes` as in get().
+template <class T> void put(std::string& out, const T& v, const char* nodes) {
+  if constexpr (is_opt_v<T>) {
+    if (!v)
+      out += "null";
+    else
+      put(out, *v, nodes);
+  } else {
+    const char* next = nodes[0] ? nodes + 1 : nodes;
+    if constexpr (is_list<T>::value) {
+      out += '[';
+      bool first = true;
+      for (const auto& x : v) {
+        if (!first)
+          out += ',';
+        first = false;
+        put(out, x, next);
+      }
+      out += ']';
+    } else if constexpr (is_map<T>::value) {
+      using P = typename decltype(v.v)::value_type;
+      out += '{';
+      bool first = true;
+      for (const auto& [k, x] : v) {
+        if (!first)
+          out += ',';
+        first = false;
+        put_string(out, to_text(k));
+        out += ':';
+        put(out, x, next + node_count<typename P::first_type>());
+      }
+      out += '}';
+    } else if constexpr (is_struct<T>::value) {
+      out += '{';
+      [&]<size_t... I>(std::index_sequence<I...>) {
+        size_t off = 0;
+        (
+            [&] {
+              using F = std::tuple_element_t<I, decltype(v.t)>;
+              if (I)
+                out += ',';
+              put_string(out, T::names::names[I]);
+              out += ':';
+              put(out, std::get<I>(v.t), next + off);
+              off += node_count<F>();
+            }(),
+            ...);
+      }(std::make_index_sequence<std::tuple_size_v<decltype(v.t)>>{});
+      out += '}';
+    } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<T, std::string_view>) {
+      if (*nodes == 'j')
+        out += minify(v);
+      else if (*nodes == 'b')
+        put_string(out, blob_text(v));
+      else
+        put_string(out, v);
+    } else if constexpr (std::is_same_v<T, bool>) {
+      out += v ? "true" : "false";
+    } else if constexpr (std::is_same_v<T, double>) {
+      out += fmt_double(v);
+    } else if constexpr (is_dec_v<T>) {
+      // As a double.
+      out += fmt_double(std::strtod(to_text(v).c_str(), nullptr));
+    } else if constexpr (is_int_v<T>) {
+      out += to_text(v);
+    } else {
+      put_string(out, to_text(v));
+    }
+  }
+}
+// The text of a nested value (put_nested) whose JSON members
+// (`nodes`, as in get()) are shown as written, unquoted.
+template <class T> void put_nested_json(std::string& o, const T& x, const char* nodes) {
+  if constexpr (is_opt_v<T>) {
+    if (x)
+      put_nested_json(o, *x, nodes);
+    else
+      o += "NULL";
+  } else {
+    const char* next = nodes[0] ? nodes + 1 : nodes;
+    if constexpr (is_list<T>::value) {
+      o += '[';
+      bool first = true;
+      for (const auto& e : x) {
+        if (!first)
+          o += ", ";
+        first = false;
+        // JSON list elements are shown as written (in structs and maps
+        // they are quoted like strings).
+        using E = unopt_t<std::decay_t<decltype(e)>>;
+        if constexpr (std::is_convertible_v<E, std::string_view>) {
+          if (*next == 'j' && !is_null(e)) {
+            o += std::string_view(val(e));
+            continue;
+          }
+        }
+        put_nested_json(o, e, next);
+      }
+      o += ']';
+    } else if constexpr (is_map<T>::value) {
+      using P = typename decltype(x.v)::value_type;
+      o += '{';
+      bool first = true;
+      for (const auto& [k, v] : x) {
+        if (!first)
+          o += ", ";
+        first = false;
+        put_nested_json(o, k, next);
+        o += '=';
+        put_nested_json(o, v, next + node_count<typename P::first_type>());
+      }
+      o += '}';
+    } else if constexpr (is_struct<T>::value) {
+      o += '{';
+      [&]<size_t... I>(std::index_sequence<I...>) {
+        size_t off = 0;
+        (
+            [&] {
+              using F = std::tuple_element_t<I, decltype(x.t)>;
+              if (I)
+                o += ", ";
+              nested_str(o, T::names::names[I], true);
+              o += ": ";
+              put_nested_json(o, std::get<I>(x.t), next + off);
+              off += node_count<F>();
+            }(),
+            ...);
+      }(std::make_index_sequence<std::tuple_size_v<decltype(x.t)>>{});
+      o += '}';
+    } else if constexpr (std::is_convertible_v<T, std::string_view>) {
+      if (*nodes == 'b')
+        put_nested(o, blob_text(x));
+      else
+        put_nested(o, x);
+    } else {
+      put_nested(o, x);
+    }
+  }
+}
+} // namespace json
+
+// to_json(x) / CAST(x AS JSON); `nodes` flags JSON parts of x's type.
+template <class R, class T> R to_json(const T& v, std::string_view nodes) {
+  if constexpr (is_opt_v<T>) {
+    if (!v)
+      return R{};
+    return to_json<R>(*v, nodes);
+  } else {
+    std::string out;
+    json::put(out, v, nodes.data());
+    return R{std::move(out)};
+  }
+}
+// CAST(json AS T); `nodes` flags JSON parts of T.
+template <class R, class T> R from_json(const T& v, std::string_view nodes) {
+  if constexpr (is_opt_v<T>) {
+    if (!v)
+      return R{};
+    return from_json<R>(*v, nodes);
+  } else {
+    std::string_view s = json::check(v);
+    const char* p = s.data();
+    const char* e = p + s.size();
+    auto bad = [&](const char* what) { fail("Conversion Error: cannot cast JSON " + std::string(s) + ": " + what); };
+    R out = json::get<R>(p, e, nodes.data(), bad);
+    if (json::ws(p, e) != e)
+      bad("unexpected text after the value");
+    return out;
+  }
+}
+// json_object(k, v, ...): the values are JSON text already (NULL: null).
+template <class R, class... A> R json_object(const A&... a) {
+  std::string out = "{";
+  size_t i = 0;
+  auto one = [&](const auto& x) {
+    if (i % 2 == 0) {
+      if (i)
+        out += ',';
+      if (is_null(x))
+        fail("Invalid Input Error: json_object() keys can not be NULL");
+      json::put_string(out, to_text(val(x)));
+      out += ':';
+    } else {
+      out += is_null(x) ? std::string("null") : std::string(val(x));
+    }
+    ++i;
+  };
+  (one(a), ...);
+  return R{out + "}"};
+}
+template <class R, class... A> R json_array(const A&... a) {
+  std::string out = "[";
+  bool first = true;
+  auto one = [&](const auto& x) {
+    if (!first)
+      out += ',';
+    first = false;
+    out += is_null(x) ? std::string("null") : std::string(val(x));
+  };
+  (one(a), ...);
+  return R{out + "]"};
+}
+
+using JsonList = List<std::optional<std::string>>;
+struct json_extract_f {
+  std::optional<std::string> operator()(std::string_view j, std::string_view path) const;
+  std::optional<std::string> operator()(std::string_view j, int64_t i) const;
+  JsonList operator()(std::string_view j, const JsonList& paths) const;
+};
+struct json_extract_string_f {
+  std::optional<std::string> operator()(std::string_view j, std::string_view path) const;
+  std::optional<std::string> operator()(std::string_view j, int64_t i) const;
+  JsonList operator()(std::string_view j, const JsonList& paths) const;
+};
+// Paths with wildcards: every match.
+struct json_extract_all_f {
+  JsonList operator()(std::string_view j, std::string_view path) const;
+};
+struct json_extract_string_all_f {
+  JsonList operator()(std::string_view j, std::string_view path) const;
+};
+struct json_exists_f {
+  bool operator()(std::string_view j, std::string_view path) const;
+};
+struct json_type_f {
+  std::optional<std::string> operator()(std::string_view j) const;
+  std::optional<std::string> operator()(std::string_view j, std::string_view path) const;
+};
+struct json_valid_f {
+  bool operator()(std::string_view j) const { return json::valid(j); }
+};
+struct json_structure_f {
+  std::string operator()(std::string_view j) const;
+};
+// DuckDB's json_serialize_sql, from DuckDB's library (see duckdb_export).
+struct json_serialize_sql_f {
+  std::string operator()(std::string_view sql) const;
+};
+struct json_array_length_f {
+  std::optional<uint64_t> operator()(std::string_view j) const;
+  std::optional<uint64_t> operator()(std::string_view j, std::string_view path) const;
+};
+struct json_keys_f {
+  std::optional<JsonList> operator()(std::string_view j) const;
+  std::optional<JsonList> operator()(std::string_view j, std::string_view path) const;
+};
+struct json_contains_f {
+  bool operator()(std::string_view a, std::string_view b) const;
+};
+// json(x): minified.
+struct json_f {
+  std::string operator()(std::string_view j) const { return json::minify(json::check(j)); }
+};
+// CAST(text AS JSON): validated, kept as written.
+struct json_check_f {
+  std::string operator()(std::string_view j) const {
+    json::check(j);
+    return std::string(j);
+  }
+};
+struct json_pretty_f {
+  std::string operator()(std::string_view j) const { return json::pretty(json::check(j)); }
+};
+struct json_merge_patch_f {
+  std::string operator()(std::string_view a, std::string_view b) const {
+    std::string_view t = json::check(a), p = json::check(b);
+    // A document that is not an object is replaced by the patch as is.
+    if (t.empty() || t[0] != '{')
+      return json::minify(p);
+    return json::merge_patch(t, p);
+  }
+};
+// json_group_object: from the lists of keys and values (JSON text).
+struct json_group_object_f {
+  std::string operator()(const JsonList& k, const JsonList& v) const;
+};
+
+// JSON values (read_json): newline-delimited or any sequence of values
+// (format 1), one array of them (2), or either, detected (0). With
+// `records`, every value is an object whose keys are the columns;
+// otherwise each whole value is the single column. Read sequentially.
+class JsonReader {
+public:
+  JsonReader(const char* path, int format, bool records);
+  JsonReader(JsonReader& base, size_t) : base_(&base) {}
+  JsonReader(const JsonReader&) = delete;
+  JsonReader& operator=(const JsonReader&) = delete;
+
+  size_t split(size_t) { return 1; }
+  void check_split() const {}
+  size_t estimate_rows() const { return 0; }
+  // Any key may appear in a later value: a missing one is NULL.
+  bool has_column(std::string_view) const { return true; }
+  // `json_nodes`: per node of the column's type (pre-order), 'j' if it
+  // holds the JSON type (kept as JSON text).
+  // `fmts`: strptime formats, joined by U+001F, that digits in json_nodes
+  // name (DATE and TIMESTAMP strings read with them).
+  size_t column(std::string_view name, const char* json_nodes = "", const char* fmts = "");
+  size_t column_at(size_t i, const char*) { return i; }
+  bool next() { return base_ ? base_->next() : step(); }
+
+  template <class T> T get(size_t i, const char* col) const {
+    if (base_)
+      return base_->get<T>(i, col);
+    const char* p = spans_[i].b;
+    if (!p) {
+      if constexpr (is_opt_v<T>)
+        return T{};
+      else
+        bad(col, "missing value");
+    }
+    json::strp_fmts = &cols_[i].fmts;
+    return jget<T>(p, spans_[i].e, cols_[i].nodes.c_str(), col);
+  }
+
+private:
+  struct Span {
+    const char* b = nullptr;
+    const char* e = nullptr;
+  };
+  struct Col {
+    std::string name, nodes;
+    std::vector<std::string> fmts; // see json::strp_fmts
+  };
+  bool step();
+  [[noreturn]] void bad(const char* col, const char* what) const;
+
+  static const char* ws(const char* p, const char* e) { return json::ws(p, e); }
+  static const char* skip(const char* p, const char* e) { return json::skip(p, e); }
+  static std::string str(const char*& p, const char* e) { return json::str(p, e); }
+  static std::string_view token(const char*& p, const char* e) { return json::token(p, e); }
+  template <class T> T jget(const char*& p, const char* e, const char* nodes, const char* col) const {
+    return json::get<T>(p, e, nodes, [&](const char* what) { bad(col, what); });
+  }
+
+  std::string path_;
+  std::string data_;
+  const char* p_ = nullptr;
+  const char* end_ = nullptr;
+  int format_ = 0;
+  bool records_ = true, array_ = false, started_ = false;
+  std::vector<Col> cols_;
+  std::vector<Span> spans_;
+  JsonReader* base_ = nullptr;
+};
+
+// A table of a SQLite database (sqlite_scan), read through libsqlite3
+// (loaded when first needed). Read sequentially: split() gives one part,
+// which reads through its base.
+// A table or query of a PostgreSQL database, through the system's libpq
+// (loaded when needed): `COPY (SELECT …) TO STDOUT` in text format. Per
+// column, a name and a kind ('.' text as is, 'b' boolean, 'T' microseconds
+// since the epoch, 'I' "months days micros", 'X' hex bytes, 'A' + JSON nodes
+// an array as JSON).
+class PgReader {
+public:
+  struct ColSpec {
+    const char* name;
+    const char* kind;
+  };
+  PgReader(const char* conninfo, const char* sql, std::initializer_list<ColSpec> cols);
+  PgReader(PgReader& base, size_t) : base_(&base) {}
+  ~PgReader();
+  PgReader(const PgReader&) = delete;
+  PgReader& operator=(const PgReader&) = delete;
+
+  size_t split(size_t) { return 1; }
+  void check_split() const {}
+  size_t estimate_rows() const { return 0; }
+  size_t column(std::string_view name);
+  bool has_column(std::string_view name) const;
+  size_t column_at(size_t i, const char*) { return i; }
+  bool next() { return base_ ? base_->next() : step(); }
+
+  template <class T> T get(size_t i, const char* col) const {
+    if (base_)
+      return base_->get<T>(i, col);
+    if constexpr (is_opt<T>::value) {
+      if (null_[i])
+        return T{};
+      return T{value<typename is_opt<T>::inner>(i, col)};
+    } else {
+      if (null_[i])
+        fail("PostgreSQL: NULL in column \"" + std::string(col) + "\"");
+      return value<T>(i, col);
+    }
+  }
+
+private:
+  bool step();
+  [[noreturn]] void invalid(std::string_view s, const char* col) const;
+  static Interval interval(std::string_view s, bool& ok);
+  static std::string hex_bytes(std::string_view hex);
+
+  template <class T> T value(size_t i, const char* col) const {
+    std::string_view s = fields_[i];
+    const char k = kinds_[i][0];
+    T out{};
+    if constexpr (std::is_same_v<T, Timestamp> || std::is_same_v<T, TimestampTz>) {
+      int64_t us = 0;
+      if (k == 'T' && parse_value(s, us))
+        return T(us);
+    } else if constexpr (std::is_same_v<T, Interval>) {
+      bool ok = false;
+      out = interval(s, ok);
+      if (ok)
+        return out;
+    } else if constexpr (std::is_same_v<T, std::string>) {
+      return k == 'X' ? hex_bytes(s) : std::string(s);
+    } else if constexpr (is_list<T>::value) {
+      const char* p = s.data();
+      const char* e = p + s.size();
+      auto bad = [&](const char*) { invalid(s, col); };
+      out = json::get<T>(p, e, kinds_[i].c_str() + 1, bad);
+      return out;
+    } else {
+      if (parse_value(s, out))
+        return out;
+    }
+    invalid(s, col);
+  }
+
+  PgReader* base_ = nullptr;
+  void* conn_ = nullptr;
+  char* row_ = nullptr;
+  std::vector<std::string> names_, kinds_;
+  std::vector<std::string_view> fields_;
+  std::vector<std::string> unescaped_;
+  std::vector<bool> null_;
+};
+
+// A table or query of a MySQL or MariaDB database, through the system's
+// client library (libmariadb or libmysqlclient, loaded when needed), in the
+// text protocol. Per column, a name and a kind ('.' text as is, 'b' a
+// boolean 0/1, 'z' a date or time where zero dates are NULL, 't' a TIME as
+// text without trailing zero fraction digits).
+class MyReader {
+public:
+  struct ColSpec {
+    const char* name;
+    const char* kind;
+  };
+  MyReader(const char* conninfo, const char* sql, std::initializer_list<ColSpec> cols);
+  MyReader(MyReader& base, size_t) : base_(&base) {}
+  ~MyReader();
+  MyReader(const MyReader&) = delete;
+  MyReader& operator=(const MyReader&) = delete;
+
+  size_t split(size_t) { return 1; }
+  void check_split() const {}
+  size_t estimate_rows() const { return 0; }
+  size_t column(std::string_view name);
+  bool has_column(std::string_view name) const;
+  size_t column_at(size_t i, const char*) { return i; }
+  bool next() { return base_ ? base_->next() : step(); }
+
+  template <class T> T get(size_t i, const char* col) const {
+    if (base_)
+      return base_->get<T>(i, col);
+    if constexpr (is_opt<T>::value) {
+      if (null_[i])
+        return T{};
+      return T{value<typename is_opt<T>::inner>(i, col)};
+    } else {
+      if (null_[i])
+        fail("MySQL: NULL in column \"" + std::string(col) + "\"");
+      return value<T>(i, col);
+    }
+  }
+
+private:
+  bool step();
+  [[noreturn]] void invalid(std::string_view s, const char* col) const;
+
+  template <class T> T value(size_t i, const char* col) const {
+    std::string_view s = fields_[i];
+    T out{};
+    if constexpr (std::is_same_v<T, bool>) {
+      return s != "0";
+    } else if constexpr (std::is_same_v<T, std::string>) {
+      return std::string(s);
+    } else {
+      if (parse_value(s, out))
+        return out;
+    }
+    invalid(s, col);
+  }
+
+  MyReader* base_ = nullptr;
+  void* conn_ = nullptr;
+  void* res_ = nullptr;
+  std::vector<std::string> names_, kinds_;
+  std::vector<std::string_view> fields_;
+  std::vector<std::string> times_;
+  std::vector<bool> null_;
+};
+
+class SqliteReader {
+public:
+  SqliteReader(const char* path, const char* table);
+  SqliteReader(SqliteReader& base, size_t) : base_(&base) {}
+  ~SqliteReader();
+  SqliteReader(const SqliteReader&) = delete;
+  SqliteReader& operator=(const SqliteReader&) = delete;
+
+  size_t split(size_t) { return 1; }
+  void check_split() const {}
+  size_t estimate_rows() const { return 0; }
+  size_t column(std::string_view name);
+  bool has_column(std::string_view name) const;
+  size_t column_at(size_t i, const char*) { return i; }
+  bool next() { return base_ ? base_->next() : step(); }
+
+  template <class T> T get(size_t i, const char* col) const {
+    if (base_)
+      return base_->get<T>(i, col);
+    const int t = type(i);
+    if constexpr (is_opt<T>::value) {
+      if (t == 5)
+        return T{};
+      return T{value<typename is_opt<T>::inner>(i, t, col)};
+    } else {
+      if (t == 5)
+        fail(path_ + ": NULL in column \"" + col + "\"");
+      return value<T>(i, t, col);
+    }
+  }
+
+private:
+  bool step();
+  int type(size_t i) const;
+  int64_t int64(size_t i) const;
+  double real(size_t i) const;
+  std::string_view text(size_t i) const;
+  [[noreturn]] void invalid(std::string_view s, const char* col) const;
+
+  template <class T> T value(size_t i, int t, const char* col) const {
+    // SQLite's storage classes: 1 INTEGER, 2 FLOAT, 3 TEXT, 4 BLOB.
+    if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+      if (t == 1)
+        return T(int64(i));
+    } else if constexpr (std::is_same_v<T, double>) {
+      if (t == 1 || t == 2)
+        return real(i);
+    }
+    std::string_view s = text(i);
+    T out{};
+    if constexpr (std::is_same_v<T, std::string>)
+      out = std::string(s);
+    else if (!parse_value(s, out))
+      invalid(s, col);
+    return out;
+  }
+
+  SqliteReader* base_ = nullptr;
+  std::string path_;
+  void* db_ = nullptr;
+  void* stmt_ = nullptr;
+  std::vector<std::string> names_;
+};
 
 class ParquetReader {
 public:
@@ -3661,6 +5083,7 @@ public:
 
   // Index of a top-level column; fails if it does not exist.
   size_t column(std::string_view name);
+  bool has_column(std::string_view name) const;
 
   bool next() {
     if (row_ + 1 < rows_) {
@@ -3672,20 +5095,123 @@ public:
 
   template <class T> T get(size_t i, const char* col) const {
     const pq::Column& c = cols_[i];
-    if constexpr (is_opt<T>::value) {
+    if (c.nest >= 0) {
+      if constexpr (is_nested_v<unopt_t<T>>)
+        return nested_get<T>(nests_[size_t(c.nest)], col);
+      else
+        mismatch(col);
+    }
+    if constexpr (is_nested_v<unopt_t<T>>) {
+      mismatch(col);
+    } else if constexpr (is_opt<T>::value) {
       if (c.optional && !c.valid[row_])
         return T{};
-      return T{value<typename is_opt<T>::inner>(c, col)};
+      return T{value<typename is_opt<T>::inner>(c, row_, col)};
     } else {
       if (c.optional && !c.valid[row_])
         unexpected_null(col);
-      return value<T>(c, col);
+      return value<T>(c, row_, col);
     }
   }
 
 private:
-  template <class T> T value(const pq::Column& c, const char* col) const {
-    const size_t r = row_;
+  // A nested column: the normalized schema (shared by the parts of a
+  // split reader) and the decoded leaves of the current row group, with
+  // each row's first level and value index per leaf.
+  struct NestSpec {
+    pq::Node root;
+    std::vector<size_t> leaf_ids; // file leaf index of each leaf
+  };
+  struct Nest {
+    std::shared_ptr<const NestSpec> spec;
+    std::vector<pq::Column> leaves;
+    std::vector<std::vector<uint32_t>> rl, rv;
+  };
+  struct NCur {
+    std::vector<uint32_t> l, v;
+  };
+  template <class T> T nested_get(const Nest& n, const char* col) const {
+    const size_t k = n.leaves.size();
+    NCur c{std::vector<uint32_t>(k), std::vector<uint32_t>(k)};
+    for (size_t i = 0; i < k; ++i) {
+      c.l[i] = n.rl[i][row_];
+      c.v[i] = n.rv[i][row_];
+    }
+    return nread<T>(n, n.spec->root, c, col);
+  }
+  static int nlevel(const Nest& n, const pq::Node& nd, const NCur& c) {
+    const pq::Column& f = n.leaves[nd.leaf0];
+    return f.max_def == 0 ? 0 : f.defs[c.l[nd.leaf0]];
+  }
+  static void nskip(const pq::Node& nd, NCur& c) {
+    for (uint32_t i = nd.leaf0; i < nd.leaf0 + nd.nleaf; ++i)
+      ++c.l[i];
+  }
+  // More elements of the list `nd` follow.
+  static bool nmore(const Nest& n, const pq::Node& nd, const NCur& c) {
+    const pq::Column& f = n.leaves[nd.leaf0];
+    size_t li = c.l[nd.leaf0];
+    return li < f.reps.size() && f.reps[li] == nd.rep;
+  }
+  template <class T> T nread(const Nest& n, const pq::Node& nd, NCur& c, const char* col) const {
+    if constexpr (is_opt_v<T>) {
+      if (nd.opt && nlevel(n, nd, c) < nd.def) {
+        nskip(nd, c);
+        return T{};
+      }
+      return T{nread<typename is_opt<T>::inner>(n, nd, c, col)};
+    } else if constexpr (is_list<T>::value) {
+      if (nd.kind != pq::Node::List)
+        mismatch(col);
+      T out;
+      if (nlevel(n, nd, c) < nd.rdef) {
+        nskip(nd, c);
+        return out;
+      }
+      do
+        out.v.push_back(nread<typename T::value_type>(n, nd.kids[0], c, col));
+      while (nmore(n, nd, c));
+      return out;
+    } else if constexpr (is_map<T>::value) {
+      if (nd.kind != pq::Node::Map)
+        mismatch(col);
+      T out;
+      if (nlevel(n, nd, c) < nd.rdef) {
+        nskip(nd, c);
+        return out;
+      }
+      using P = typename decltype(out.v)::value_type;
+      do {
+        auto k = nread<typename P::first_type>(n, nd.kids[0], c, col);
+        typename P::second_type v{};
+        if (nd.kids.size() > 1)
+          v = nread<typename P::second_type>(n, nd.kids[1], c, col);
+        out.v.emplace_back(std::move(k), std::move(v));
+      } while (nmore(n, nd, c));
+      return out;
+    } else if constexpr (is_struct<T>::value) {
+      T out;
+      constexpr size_t N = std::tuple_size_v<decltype(out.t)>;
+      if (nd.kind != pq::Node::Struct || nd.kids.size() != N)
+        mismatch(col);
+      [&]<size_t... I>(std::index_sequence<I...>) {
+        ((std::get<I>(out.t) = nread<std::tuple_element_t<I, decltype(out.t)>>(n, nd.kids[I], c, col)), ...);
+      }(std::make_index_sequence<N>{});
+      return out;
+    } else {
+      if (nd.kind != pq::Node::Leaf)
+        mismatch(col);
+      const pq::Column& f = n.leaves[nd.leaf0];
+      uint32_t& li = c.l[nd.leaf0];
+      bool present = f.max_def == 0 || f.defs[li] == f.max_def;
+      ++li;
+      if (!present)
+        unexpected_null(col);
+      return value<T>(f, c.v[nd.leaf0]++, col);
+    }
+  }
+
+  template <class T> T value(const pq::Column& c, size_t r, const char* col) const {
     const bool bytes = c.phys == pq::BYTE_ARRAY || c.phys == pq::FIXED;
     if constexpr (std::is_same_v<T, std::string>) {
       if (!bytes)
@@ -3715,9 +5241,17 @@ private:
       return TimestampTz(pq::unit_micros(c.n(r), c.unit));
     } else if constexpr (std::is_same_v<T, Time>) {
       return Time{pq::unit_micros(c.n(r), c.unit)};
+    } else if constexpr (std::is_same_v<T, TimeTz>) {
+      return TimeTz(pq::unit_micros(c.n(r), c.unit), 0); // UTC
     } else if constexpr (std::is_same_v<T, Interval>) {
       std::string_view s = c.str[r];
       Interval iv;
+      if (c.phys == pq::BYTE_ARRAY) {
+        // As text (how DuckDB files' intervals are copied: exactly).
+        if (!parse_interval(s, iv))
+          fail("Conversion Error: Could not convert string '" + std::string(s) + "' to INTERVAL");
+        return iv;
+      }
       std::memcpy(&iv.months, s.data(), 4);
       std::memcpy(&iv.days, s.data() + 4, 4);
       if (s.size() == 16) {
@@ -3733,12 +5267,20 @@ private:
       if (c.kind == pq::Kind::Unsigned)
         v = __int128(uint64_t(c.n(r)));
       return T::raw(rescale(v, c.scale, T::scale));
+    } else if constexpr (is_enum_v<T>) {
+      // ENUMs are written as their names.
+      T e;
+      if (!parse_value(std::string_view(c.str[r]), e))
+        fail("Conversion Error: Could not convert string '" + std::string(c.str[r]) + "' to " + type_name<T>());
+      return e;
     } else {
       static_assert(sizeof(T) == 0, "unsupported Parquet column type");
     }
   }
   bool next_group();
   void decode(pq::Column& c, size_t leaf);
+  // A column's settings, without its data.
+  static pq::Column column_config(const pq::Column& b);
   [[noreturn]] void unexpected_null(const char* col) const;
   [[noreturn]] void mismatch(const char* col) const;
 
@@ -3750,7 +5292,8 @@ private:
   struct Meta;
   std::shared_ptr<Meta> meta_;
   std::vector<pq::Column> cols_;
-  std::vector<size_t> leaves_; // leaf index of each entry in cols_
+  std::vector<Nest> nests_;
+  std::vector<size_t> leaves_; // leaf index of each entry in cols_ (flat ones)
   std::vector<size_t> gstarts_; // first row group of each part
   size_t group_ = 0, next_g_ = 0, group_end_ = SIZE_MAX;
   size_t row_ = 0, rows_ = 0;
@@ -3759,7 +5302,18 @@ private:
 // The type of an output column, for writers that need it up front.
 enum class OutKind : uint8_t {
   I8, I16, I32, I64, I128, U8, U16, U32, U64, Float, Text, Bool, Date, Timestamp, Time, Interval, Decimal,
-  TimestampTz
+  TimestampTz, Nested, TimeTz, Blob
+};
+// A node of a nested output column's type, in pre-order: LIST and MAP
+// stand for their three-level Parquet groups.
+struct PqNode {
+  enum Kind : uint8_t { Leaf, List, Struct, Map };
+  const char* name;
+  Kind kind;
+  OutKind leaf; // a leaf's type
+  int width, scale;
+  uint32_t children;
+  bool opt;
 };
 struct OutCol {
   const char* name;
@@ -3767,6 +5321,7 @@ struct OutCol {
   int width; // DECIMAL precision
   int scale;
   bool nullable;
+  std::vector<PqNode> nested = {}; // OutKind::Nested: the type, root first
 };
 
 class ParquetWriter {
@@ -3775,7 +5330,9 @@ public:
   ~ParquetWriter() { close(); }
 
   template <class T> void field(const T& v) {
-    if constexpr (is_opt_v<T>) {
+    if constexpr (is_nested_v<unopt_t<T>>) {
+      nested_field(v);
+    } else if constexpr (is_opt_v<T>) {
       if (v)
         field(*v);
       else
@@ -3783,39 +5340,7 @@ public:
     } else if constexpr (std::is_same_v<std::decay_t<T>, std::nullopt_t>) {
       null();
     } else {
-      Buf& b = next_col();
-      if constexpr (std::is_same_v<T, bool>) {
-        b.put_bool(v);
-      } else if constexpr (is_int_v<T>) {
-        if constexpr (sizeof(T) > 8)
-          b.put_be16(__int128(v));
-        else if constexpr (sizeof(T) == 8)
-          b.put(int64_t(v));
-        else
-          b.put(int32_t(v));
-      } else if constexpr (std::is_same_v<T, double>) {
-        b.put(v);
-      } else if constexpr (std::is_same_v<T, Date>) {
-        b.put(v.days);
-      } else if constexpr (std::is_same_v<T, Timestamp> || std::is_same_v<T, TimestampTz> ||
-                           std::is_same_v<T, Time>) {
-        b.put(v.micros);
-      } else if constexpr (std::is_same_v<T, Interval>) {
-        b.put(v.months);
-        b.put(v.days);
-        b.put(v.micros);
-      } else if constexpr (is_dec_v<T>) {
-        if (b.phys == pq::INT32)
-          b.put(int32_t(v.v));
-        else if (b.phys == pq::INT64)
-          b.put(int64_t(v.v));
-        else
-          b.put_be16(v.v);
-      } else {
-        std::string_view s(v);
-        b.put(uint32_t(s.size()));
-        b.data.append(s);
-      }
+      put_value(next_col(), v);
     }
   }
   void end();
@@ -3827,7 +5352,7 @@ public:
 
 private:
   struct ChunkInfo {
-    size_t off, bytes, nulls;
+    size_t off, bytes, nulls, values;
   };
   struct GroupInfo {
     size_t rows = 0, bytes = 0;
@@ -3841,6 +5366,13 @@ private:
     std::vector<uint8_t> defs;
     size_t nulls = 0;
     size_t bits = 0; // BOOLEAN values so far
+    // A leaf of a nested column: its levels, maximum levels, path in the
+    // schema, and the first level of each row.
+    bool nested = false;
+    int16_t max_def = 0, max_rep = 0;
+    std::vector<uint8_t> reps;
+    std::vector<uint32_t> row_starts;
+    std::vector<std::string> path;
     template <class V> void put(V v) { data.append(reinterpret_cast<const char*>(&v), sizeof v); }
     void put_bool(bool v) {
       if (bits % 8 == 0)
@@ -3855,8 +5387,137 @@ private:
       data.append(b, 16);
     }
   };
+  template <class T> static void put_value(Buf& b, const T& v) {
+    if constexpr (std::is_same_v<T, bool>) {
+      b.put_bool(v);
+    } else if constexpr (is_int_v<T>) {
+      if constexpr (sizeof(T) > 8)
+        b.put_be16(__int128(v));
+      else if constexpr (sizeof(T) == 8)
+        b.put(int64_t(v));
+      else
+        b.put(int32_t(v));
+    } else if constexpr (std::is_same_v<T, double>) {
+      b.put(v);
+    } else if constexpr (std::is_same_v<T, Date>) {
+      b.put(v.days);
+    } else if constexpr (std::is_same_v<T, Timestamp> ||
+                         std::is_same_v<T, TimestampTz> ||
+                         std::is_same_v<T, Time>) {
+      b.put(v.micros);
+    } else if constexpr (std::is_same_v<T, TimeTz>) {
+      // The UTC time of day (the offset is lost).
+      b.put((v.utc() % MICROS_PER_DAY + MICROS_PER_DAY) % MICROS_PER_DAY);
+    } else if constexpr (std::is_same_v<T, Interval>) {
+      b.put(v.months);
+      b.put(v.days);
+      b.put(v.micros);
+    } else if constexpr (is_dec_v<T>) {
+      if (b.phys == pq::INT32)
+        b.put(int32_t(v.v));
+      else if (b.phys == pq::INT64)
+        b.put(int64_t(v.v));
+      else
+        b.put_be16(v.v);
+    } else {
+      std::string_view s(v);
+      b.put(uint32_t(s.size()));
+      b.data.append(s);
+    }
+  }
+  // The number of leaves of a nested type.
+  template <class T> static constexpr size_t leaf_count() {
+    using U = unopt_t<T>;
+    if constexpr (is_list<U>::value) {
+      return leaf_count<typename U::value_type>();
+    } else if constexpr (is_map<U>::value) {
+      using P = typename decltype(U::v)::value_type;
+      return leaf_count<typename P::first_type>() +
+             leaf_count<typename P::second_type>();
+    } else if constexpr (is_struct<U>::value) {
+      return []<class... F>(std::tuple<F...>*) {
+        return (size_t(0) + ... + leaf_count<F>());
+      }(static_cast<decltype(U::t)*>(nullptr));
+    } else {
+      return 1;
+    }
+  }
+  void level(size_t leaf, int r, int d) {
+    Buf& b = cols_[leaf];
+    b.reps.push_back(uint8_t(r));
+    b.defs.push_back(uint8_t(d));
+    if (d < b.max_def)
+      ++b.nulls;
+  }
+  // An absent value: one entry, at levels (r, d), in each of its leaves.
+  template <class T> void absent(size_t leaf, int r, int d) {
+    for (size_t k = 0; k < leaf_count<T>(); ++k)
+      level(leaf + k, r, d);
+  }
+  // Dremel striping: value `v` of a node at repetition level r (of its
+  // first entry), definition level d (its parent present), inside `depth`
+  // repeated nodes.
+  template <class T> void put_nested(size_t leaf, int r, int d, int depth, const T& v) {
+    if constexpr (is_opt_v<T>) {
+      if (!v)
+        absent<T>(leaf, r, d);
+      else
+        put_nested(leaf, r, d + 1, depth, *v);
+    } else if constexpr (is_list<T>::value || is_map<T>::value) {
+      using E = typename decltype(v.v)::value_type;
+      if (v.v.empty()) {
+        absent<T>(leaf, r, d);
+        return;
+      }
+      bool first = true;
+      for (const auto& e : v.v) {
+        const int er = first ? r : depth + 1;
+        first = false;
+        if constexpr (is_map<T>::value) {
+          put_nested(leaf, er, d + 1, depth + 1, e.first);
+          put_nested(leaf + leaf_count<typename E::first_type>(), er, d + 1, depth + 1, e.second);
+        } else {
+          put_nested(leaf, er, d + 1, depth + 1, e);
+        }
+      }
+    } else if constexpr (is_struct<T>::value) {
+      size_t at = leaf;
+      std::apply(
+          [&](const auto&... f) {
+            ((put_nested(at, r, d, depth, f), at += leaf_count<std::decay_t<decltype(f)>>()), ...);
+          },
+          v.t);
+    } else {
+      level(leaf, r, d);
+      Buf& b = cols_[leaf];
+      if (d < b.max_def)
+        fail(path_ + ": internal error: Parquet levels of column \"" + b.spec.name + "\"");
+      put_value(b, v);
+    }
+  }
+  template <class T> void nested_field(const T& v) {
+    const size_t c = ci_++;
+    const size_t leaf = first_[c];
+    const size_t n = first_[c + 1] - leaf;
+    if constexpr (leaf_count<T>() != 0)
+      if (n != leaf_count<T>())
+        fail(path_ + ": internal error: leaves of column \"" + outs_[c].name + "\"");
+    for (size_t k = 0; k < n; ++k)
+      cols_[leaf + k].row_starts.push_back(uint32_t(cols_[leaf + k].defs.size()));
+    if constexpr (is_opt_v<T>) {
+      if (!v) {
+        if (!outs_[c].nullable)
+          fail(path_ + ": NULL in NOT NULL column \"" + outs_[c].name + "\"");
+        absent<T>(leaf, 0, 0);
+        return;
+      }
+      put_nested(leaf, 0, outs_[c].nullable ? 1 : 0, 0, *v);
+    } else {
+      put_nested(leaf, 0, outs_[c].nullable ? 1 : 0, 0, v);
+    }
+  }
   Buf& next_col() {
-    Buf& b = cols_[ci_++];
+    Buf& b = cols_[first_[ci_++]];
     if (b.spec.nullable)
       b.defs.push_back(1);
     return b;
@@ -3869,14 +5530,16 @@ private:
   std::string path_;
   FILE* f_ = nullptr;
   bool memory_ = false;
-  std::vector<Buf> cols_;
+  std::vector<Buf> cols_; // one per leaf
+  std::vector<OutCol> outs_;
+  std::vector<size_t> first_; // each output column's first leaf, then the end
   size_t ci_ = 0;
   size_t rows_ = 0, total_rows_ = 0;
   size_t offset_ = 0;
   std::vector<GroupInfo> groups_;
 };
 
-// The output of a model: CSV, or Parquet when the path ends in `.parquet`.
+// The output of a query: CSV, or Parquet when the path ends in `.parquet`.
 class Writer {
 public:
   Writer(const char* path, std::vector<OutCol> cols);
@@ -3888,6 +5551,34 @@ public:
       pq_->field(v);
     else
       csv_->field(v);
+  }
+  // A nested value with JSON members (`nodes`, as in json::get).
+  // A BLOB: bytes in Parquet, escaped text in CSV.
+  template <class T> void field_blob(const T& v) {
+    if (pq_) {
+      pq_->field(v);
+    } else if constexpr (is_opt_v<T>) {
+      if (v)
+        csv_->field(std::string_view(blob_text(*v)));
+      else
+        csv_->field(v);
+    } else {
+      csv_->field(std::string_view(blob_text(v)));
+    }
+  }
+  template <class T> void field_json(const T& v, std::string_view nodes) {
+    if (pq_) {
+      pq_->field(v);
+    } else if constexpr (is_opt_v<T>) {
+      if (v)
+        field_json(*v, nodes);
+      else
+        csv_->field(v);
+    } else {
+      std::string o;
+      json::put_nested_json(o, v, nodes.data());
+      csv_->field(std::string_view(o));
+    }
   }
   void end() {
     if (pq_)
@@ -3908,6 +5599,331 @@ private:
   std::unique_ptr<ParquetWriter> pq_;
 };
 
+// ------------------------------------------------------- nested functions
+//
+// Constructors take the result type R; the `_f` functors run on non-NULL
+// arguments (sqlc::call makes them NULL-propagating).
+
+template <class R, class... A> R list_value(const A&... a) {
+  R r;
+  r.v.reserve(sizeof...(A));
+  (r.v.push_back(member_cast<typename R::value_type>(a)), ...);
+  return r;
+}
+template <class R, class... A> R struct_pack(const A&... a) {
+  R r;
+  [&]<size_t... I>(std::index_sequence<I...>) {
+    ((std::get<I>(r.t) = member_cast<std::tuple_element_t<I, decltype(r.t)>>(a)), ...);
+  }(std::index_sequence_for<A...>{});
+  return r;
+}
+template <class R> void map_put(R& m, const auto& k, const auto& v) {
+  using P = typename decltype(m.v)::value_type;
+  if (is_null(k))
+    fail("Invalid Input Error: Map keys can not be NULL.");
+  auto key = member_cast<typename P::first_type>(val(k));
+  for (const auto& e : m.v)
+    if (e.first == key)
+      fail("Invalid Input Error: Map keys must be unique.");
+  m.v.emplace_back(std::move(key), member_cast<typename P::second_type>(v));
+}
+template <class R> void map_fill(R&) {}
+template <class R, class K, class V, class... Rest> void map_fill(R& m, const K& k, const V& v, const Rest&... rest) {
+  map_put(m, k, v);
+  map_fill(m, rest...);
+}
+template <class R, class... A> R map_value(const A&... a) {
+  R m;
+  map_fill(m, a...);
+  return m;
+}
+// map(keys, values)
+struct map_lists_f {
+  template <class K, class V> auto operator()(const List<K>& k, const List<V>& v) const {
+    if (k.size() != v.size())
+      fail("Invalid Input Error: Key list has a different size from Value list (" + std::to_string(k.size()) +
+           " keys, " + std::to_string(v.size()) + " values)");
+    Map<typename is_opt<K>::inner, V> m;
+    for (size_t i = 0; i < k.size(); ++i)
+      map_put(m, k[i], v[i]);
+    return m;
+  }
+};
+template <size_t I> struct field_f {
+  template <class S> auto operator()(const S& s) const { return std::get<I>(s.t); }
+};
+struct list_len_f {
+  template <class L> int64_t operator()(const L& l) const { return int64_t(l.size()); }
+};
+// l[i]: 1-based, negative from the end, NULL outside.
+struct list_extract_f {
+  template <class E> E operator()(const List<E>& l, int64_t i) const {
+    int64_t n = int64_t(l.size());
+    if (i < 0)
+      i += n + 1;
+    if (i < 1 || i > n)
+      return E{};
+    return l[size_t(i - 1)];
+  }
+  std::optional<std::string> operator()(std::string_view s, int64_t i) const;
+};
+// m[k]: the value, NULL if absent.
+struct map_get_f {
+  template <class K, class V, class X> V operator()(const Map<K, V>& m, const X& k) const {
+    for (const auto& [mk, mv] : m)
+      if (mk == k)
+        return mv;
+    return V{};
+  }
+};
+// map_extract(m, k): [value] or [].
+struct map_extract_f {
+  template <class K, class V, class X> List<V> operator()(const Map<K, V>& m, const X& k) const {
+    List<V> r;
+    for (const auto& [mk, mv] : m)
+      if (mk == k)
+        r.v.push_back(mv);
+    return r;
+  }
+};
+struct map_keys_f {
+  template <class K, class V> List<std::optional<K>> operator()(const Map<K, V>& m) const {
+    List<std::optional<K>> r;
+    for (const auto& e : m)
+      r.v.emplace_back(e.first);
+    return r;
+  }
+};
+struct map_values_f {
+  template <class K, class V> List<V> operator()(const Map<K, V>& m) const {
+    List<V> r;
+    for (const auto& e : m)
+      r.v.push_back(e.second);
+    return r;
+  }
+};
+// l[b:e], both 1-based and inclusive (0 is 1, negative from the end).
+struct list_slice_f {
+  template <class L> L operator()(const L& l, int64_t b, int64_t e) const {
+    int64_t n = int64_t(l.size());
+    if (b < 0)
+      b += n + 1;
+    if (e < 0)
+      e += n + 1;
+    b = std::max<int64_t>(b, 1);
+    e = std::min(e, n);
+    L r;
+    for (int64_t i = b; i <= e; ++i)
+      r.v.push_back(l[size_t(i - 1)]);
+    return r;
+  }
+  std::string operator()(std::string_view s, int64_t b, int64_t e) const;
+};
+struct list_contains_f {
+  template <class E, class X> bool operator()(const List<E>& l, const X& x) const {
+    for (const auto& e : l)
+      if (!is_null(e) && val(e) == x)
+        return true;
+    return false;
+  }
+};
+// list_position(l, x): first 1-based index of x (NULL finds NULL).
+template <class R, class L, class X> R list_position(const L& l, const X& x) {
+  if (is_null(l))
+    return R{};
+  int32_t i = 1;
+  for (const auto& e : val(l)) {
+    if (is_null(x) ? is_null(e) : (!is_null(e) && val(e) == val(x)))
+      return R{i};
+    ++i;
+  }
+  return R{};
+}
+// list_concat: a NULL list counts as empty, unless both are NULL.
+template <class R, class A, class B> R list_concat(const A& a, const B& b) {
+  if (is_null(a) && is_null(b))
+    return R{};
+  res_t<R> r;
+  if (!is_null(a))
+    r.v = val(a).v;
+  if (!is_null(b))
+    r.v.insert(r.v.end(), val(b).v.begin(), val(b).v.end());
+  return R{std::move(r)};
+}
+template <class R, class L, class X> R list_append(const L& l, const X& x) {
+  res_t<R> r;
+  if (!is_null(l))
+    r.v = val(l).v;
+  r.v.push_back(member_cast<typename res_t<R>::value_type>(x));
+  return R{std::move(r)};
+}
+template <class R, class X, class L> R list_prepend(const X& x, const L& l) {
+  res_t<R> r;
+  r.v.push_back(member_cast<typename res_t<R>::value_type>(x));
+  if (!is_null(l))
+    r.v.insert(r.v.end(), val(l).v.begin(), val(l).v.end());
+  return R{std::move(r)};
+}
+struct list_reverse_f {
+  template <class L> L operator()(const L& l) const {
+    L r = l;
+    std::reverse(r.v.begin(), r.v.end());
+    return r;
+  }
+};
+template <bool desc, bool nulls_first> struct list_sort_t {
+  template <class L> L operator()(const L& l) const {
+    L r = l;
+    std::stable_sort(r.v.begin(), r.v.end(), [&](const auto& a, const auto& b) {
+      if (is_null(a) || is_null(b))
+        return is_null(a) != is_null(b) && is_null(a) == nulls_first;
+      int c = member_cmp(val(a), val(b));
+      return desc ? c > 0 : c < 0;
+    });
+    return r;
+  }
+};
+using list_sort_f = list_sort_t<false, false>;
+using list_sort_desc_f = list_sort_t<true, false>;
+using list_sort_nf_f = list_sort_t<false, true>;
+using list_sort_desc_nf_f = list_sort_t<true, true>;
+// list_distinct: the distinct non-NULL elements (sorted).
+struct list_distinct_f {
+  template <class L> L operator()(const L& l) const {
+    L r;
+    for (const auto& e : l)
+      if (!is_null(e))
+        r.v.push_back(e);
+    std::sort(r.v.begin(), r.v.end(), [](const auto& a, const auto& b) { return member_cmp(a, b) < 0; });
+    r.v.erase(std::unique(r.v.begin(), r.v.end(), [](const auto& a, const auto& b) { return member_cmp(a, b) == 0; }),
+              r.v.end());
+    return r;
+  }
+};
+struct list_unique_f {
+  template <class L> uint64_t operator()(const L& l) const { return list_distinct_f{}(l).size(); }
+};
+struct list_count_f {
+  template <class L> int64_t operator()(const L& l) const {
+    int64_t n = 0;
+    for (const auto& e : l)
+      n += !is_null(e);
+    return n;
+  }
+};
+struct flatten_f {
+  template <class E> E operator()(const List<std::optional<E>>& l) const {
+    E r;
+    for (const auto& e : l)
+      if (e)
+        r.v.insert(r.v.end(), e->v.begin(), e->v.end());
+    return r;
+  }
+};
+struct list_has_any_f {
+  template <class A, class B> bool operator()(const A& a, const B& b) const {
+    for (const auto& x : a)
+      if (!is_null(x) && list_contains_f{}(b, val(x)))
+        return true;
+    return false;
+  }
+};
+struct list_has_all_f {
+  template <class A, class B> bool operator()(const A& a, const B& b) const {
+    for (const auto& x : b)
+      if (!is_null(x) && !list_contains_f{}(a, val(x)))
+        return false;
+    return true;
+  }
+};
+// list_sum / list_min / ... (kind 0 sum, 1 min, 2 max, 3 avg, 4 first, 5 last).
+template <class R, int Kind, class L> R list_fold(const L& l) {
+  using T = res_t<R>;
+  if (is_null(l))
+    return R{};
+  const auto& v = val(l);
+  if constexpr (Kind == 4 || Kind == 5) {
+    if (v.empty())
+      return R{};
+    return conv<R>(Kind == 4 ? v.v.front() : v.v.back());
+  } else {
+    bool any = false;
+    T acc{};
+    double sum = 0;
+    size_t n = 0;
+    for (const auto& e : v) {
+      if (is_null(e))
+        continue;
+      if constexpr (Kind == 0) {
+        if constexpr (is_dec_v<T>)
+          acc = any ? add(acc, member_cast<T>(val(e))) : member_cast<T>(val(e));
+        else
+          acc = any ? add(acc, conv<T>(val(e))) : conv<T>(val(e));
+      } else if constexpr (Kind == 1 || Kind == 2) {
+        auto x = conv<T>(val(e));
+        if (!any || (Kind == 1 ? member_cmp(x, acc) < 0 : member_cmp(x, acc) > 0))
+          acc = x;
+      } else {
+        sum += cast_f<double>{}(val(e));
+        ++n;
+      }
+      any = true;
+    }
+    if (!any)
+      return R{};
+    if constexpr (Kind == 3)
+      return R{sum / double(n)};
+    else
+      return R{acc};
+  }
+}
+// array_to_string(l, sep): the non-NULL elements as text.
+struct list_join_f {
+  template <class L> std::string operator()(const L& l, std::string_view sep) const {
+    std::string r;
+    bool first = true;
+    for (const auto& e : l) {
+      if (is_null(e))
+        continue;
+      if (!first)
+        r += sep;
+      first = false;
+      r += cast_f<std::string>{}(val(e));
+    }
+    return r;
+  }
+};
+// range(a, b, step) (exclusive) and generate_series (inclusive) as lists.
+template <bool Inclusive> struct range_list_t {
+  List<std::optional<int64_t>> operator()(int64_t a, int64_t b, int64_t step) const {
+    if (step == 0)
+      fail("Binder Error: interval cannot be 0!");
+    List<std::optional<int64_t>> r;
+    for (int64_t x = a; step > 0 ? (Inclusive ? x <= b : x < b) : (Inclusive ? x >= b : x > b); x += step)
+      r.v.emplace_back(x);
+    return r;
+  }
+};
+using range_list_f = range_list_t<false>;
+using series_list_f = range_list_t<true>;
+template <class R, class L> R list_sum(const L& l) { return list_fold<R, 0>(l); }
+template <class R, class L> R list_min(const L& l) { return list_fold<R, 1>(l); }
+template <class R, class L> R list_max(const L& l) { return list_fold<R, 2>(l); }
+template <class R, class L> R list_avg(const L& l) { return list_fold<R, 3>(l); }
+template <class R, class L> R list_first(const L& l) { return list_fold<R, 4>(l); }
+template <class R, class L> R list_last(const L& l) { return list_fold<R, 5>(l); }
+struct string_split_f {
+  List<std::optional<std::string>> operator()(std::string_view s, std::string_view sep) const;
+};
+List<std::optional<std::string>> regex_split(const void* re, std::string_view s);
+struct regexp_split_f {
+  RegexCache* c;
+  List<std::optional<std::string>> operator()(std::string_view s, std::string_view p,
+                                              std::string_view o = "") const {
+    return regex_split(c->get(p, o), s);
+  }
+};
+
 // ------------------------------------------------------- aggregate states
 //
 // `{name}_agg<R, A...>`: the state of aggregate `name` producing an R (an
@@ -3916,13 +5932,6 @@ private:
 // decides about NULLs itself; result() may be called repeatedly (window
 // frames grow) and does not change the state's meaning.
 
-template <class R> struct res {
-  using type = R;
-};
-template <class T> struct res<std::optional<T>> {
-  using type = T;
-};
-template <class R> using res_t = typename res<R>::type;
 
 template <class R, class A> struct count_if_agg {
   __int128 n = 0;
@@ -4027,7 +6036,7 @@ template <class R, class A> struct quantile_agg {
       return R{};
     size_t n = v.size();
     if (!cont) {
-      // DuckDB: the ceil(n * q)-th smallest value.
+      // The ceil(n * q)-th smallest value.
       double k = std::ceil(double(n) * q) - 1;
       size_t idx = k < 0 ? 0 : std::min(n - 1, size_t(k));
       if (desc)
@@ -4116,6 +6125,22 @@ template <class R, class A> struct mode_agg {
       }
     return best ? conv<R>(*best) : R{};
   }
+};
+
+// list() / array_agg(): the values in input order (NULLs included); NULL
+// for no rows.
+template <class R, class A> struct list_agg {
+  res_t<R> l;
+  bool any = false;
+  template <class X> void add(const X& x) {
+    l.v.push_back(member_cast<typename res_t<R>::value_type>(x));
+    any = true;
+  }
+  void merge(const list_agg& o) {
+    l.v.insert(l.v.end(), o.l.v.begin(), o.l.v.end());
+    any = any || o.any;
+  }
+  R result() const { return any ? R{l} : R{}; }
 };
 
 template <class R, class A> struct first_agg {
@@ -4294,7 +6319,7 @@ template <class R, class A, class B> struct cov_agg {
   }
 };
 
-// skewness / kurtosis (sample, as DuckDB) and kurtosis_pop, from power sums.
+// skewness / kurtosis (sample) and kurtosis_pop, from power sums.
 template <class R, class A> struct moment_agg {
   int mode = 0; // 0 skewness, 1 kurtosis, 2 kurtosis_pop
   int64_t n = 0;
@@ -4545,6 +6570,32 @@ template <class Inner, class... A> struct distinct_agg {
       if (seen.insert(t).second) {
         order.push_back(t);
         std::apply([&](const auto&... v) { inner.add(v...); }, t);
+      }
+  }
+  auto result() const { return inner.result(); }
+};
+// DISTINCT that keeps NULL as a value (list(DISTINCT x)).
+template <class Inner, class A> struct distinct_null_agg {
+  Inner inner;
+  FlatSet<std::optional<A>> seen;
+  std::vector<std::optional<A>> order;
+  distinct_null_agg() = default;
+  template <class P, class... Ps>
+  explicit distinct_null_agg(P&& p, Ps&&... ps) : inner(std::forward<P>(p), std::forward<Ps>(ps)...) {}
+  template <class X> void add(const X& x) {
+    std::optional<A> k;
+    if (!is_null(x))
+      k = conv<A>(val(x));
+    if (seen.insert(k).second) {
+      order.push_back(k);
+      inner.add(k);
+    }
+  }
+  void merge(const distinct_null_agg& o) {
+    for (const auto& t : o.order)
+      if (seen.insert(t).second) {
+        order.push_back(t);
+        inner.add(t);
       }
   }
   auto result() const { return inner.result(); }

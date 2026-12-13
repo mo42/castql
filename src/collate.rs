@@ -1,11 +1,11 @@
 //! COLLATE, applied after binding: a collated VARCHAR (`Ty::coll`) keeps
 //! its value, but comparisons, sorting, grouping, DISTINCT and window
 //! partitions use its collation key (`lower()` for NOCASE, accents stripped
-//! for NOACCENT), as in DuckDB. A group or DISTINCT row shows the first
+//! for NOACCENT). A group or DISTINCT row shows the first
 //! value seen of its key.
 
 use crate::ir::*;
-use crate::types::{Base, Ty, COLL_NOACCENT, COLL_NOCASE};
+use crate::types::{icu_locale, Base, Ty, COLL_NFC, COLL_NOACCENT, COLL_NOCASE};
 
 type R<T> = Result<T, String>;
 
@@ -38,7 +38,7 @@ impl Cx<'_> {
         self.cols.len() - 1
     }
 
-    fn coll(&self, c: ColId) -> u8 {
+    fn coll(&self, c: ColId) -> u16 {
         let t = self.cols[c].ty;
         if t.base == Base::Text {
             t.coll
@@ -52,21 +52,47 @@ impl Cx<'_> {
     }
 }
 
-/// The comparison key of `e` under collation `coll`.
-fn key(e: Expr, coll: u8) -> Expr {
-    let f = match coll {
-        COLL_NOCASE => "coll_nocase",
-        COLL_NOACCENT => "coll_noaccent",
-        _ => "coll_both",
-    };
+/// The comparison key of `e` under collation `coll`: NOCASE and NOACCENT
+/// first, then an ICU collation's sort key (bytes in the collation's order).
+fn key(e: Expr, coll: u16) -> Expr {
     let ty = Ty::new(Base::Text, e.ty.nullable);
-    Expr {
-        kind: ExprKind::Call(Func::Rt(f), vec![e]),
-        ty,
+    let e = if coll & COLL_NFC != 0 {
+        Expr {
+            kind: ExprKind::Call(Func::Rt("coll_nfc"), vec![e]),
+            ty,
+        }
+    } else {
+        e
+    };
+    let f = match coll & (COLL_NOCASE | COLL_NOACCENT) {
+        0 => None,
+        COLL_NOCASE => Some("coll_nocase"),
+        COLL_NOACCENT => Some("coll_noaccent"),
+        _ => Some("coll_both"),
+    };
+    let e = match f {
+        Some(f) => Expr {
+            kind: ExprKind::Call(Func::Rt(f), vec![e]),
+            ty,
+        },
+        None => e,
+    };
+    match icu_locale(coll) {
+        Some(loc) => Expr {
+            kind: ExprKind::Call(
+                Func::Rt("coll_icu"),
+                vec![
+                    e,
+                    Expr::lit(Lit::Text(loc.into()), Ty::non_null(Base::Text)),
+                ],
+            ),
+            ty,
+        },
+        None => e,
     }
 }
 
-fn coll_of(e: &Expr) -> u8 {
+fn coll_of(e: &Expr) -> u16 {
     if e.ty.base == Base::Text {
         e.ty.coll
     } else {
@@ -143,6 +169,7 @@ fn exprs_of(p: &mut Plan, f: &mut dyn FnMut(&mut Expr)) {
             }
         }
         Plan::Expand { sets, .. } => sets.iter_mut().flatten().for_each(f),
+        Plan::Unnest { lists, .. } => lists.iter_mut().for_each(f),
         Plan::Values { rows, .. } => rows.iter_mut().flatten().for_each(f),
         _ => {}
     }
@@ -198,6 +225,18 @@ fn first(e: Expr, ty: Ty) -> AggCall {
 fn node(p: &mut Plan, cx: &mut Cx) {
     let err = &mut cx.err;
     exprs_of(p, &mut |e| expr(e, err));
+    // An aggregate's ORDER BY sorts by collation keys.
+    if let Plan::Aggregate { aggs, .. } = p {
+        for (_, a) in aggs.iter_mut() {
+            for o in a.order.iter_mut() {
+                let coll = coll_of(&o.0);
+                if coll != 0 {
+                    let ty = o.0.ty;
+                    o.0 = key(std::mem::replace(&mut o.0, Expr::lit(Lit::Null, ty)), coll);
+                }
+            }
+        }
+    }
     match p {
         Plan::Sort { keys, .. } if keys.iter().any(|k| cx.coll(k.col) != 0) => {
             let Plan::Sort { input, mut keys } = take(p) else {
@@ -357,6 +396,7 @@ fn walk(p: &mut Plan, cx: &mut Cx) {
         Plan::Filter { input, .. }
         | Plan::Project { input, .. }
         | Plan::Expand { input, .. }
+        | Plan::Unnest { input, .. }
         | Plan::Aggregate { input, .. }
         | Plan::Sort { input, .. }
         | Plan::Ordered { input, .. }

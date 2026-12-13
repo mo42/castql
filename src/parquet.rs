@@ -183,7 +183,7 @@ fn element(r: &mut In) -> R<Element> {
                             Ok(true)
                         })?,
                         (10, 1) => e.bits = r.byte()? as i8,
-                        (8, 1) => e.utc = ft == 1,
+                        (7 | 8, 1) => e.utc = ft == 1,
                         (10, 2) => e.signed = ft == 1,
                         _ => return Ok(false),
                     }
@@ -324,6 +324,9 @@ fn base(e: &Element, interval: bool) -> R<Base> {
                 Base::TimestampTz
             } else if e.logical == 8 || matches!(e.conv, Some(9 | 10)) {
                 Base::Timestamp
+            } else if e.logical == 7 && e.utc {
+                // DuckDB's TIMETZ (normalized to UTC).
+                Base::TimeTz
             } else if e.logical == 7 || e.conv == Some(8) {
                 Base::Time
             } else if unsigned {
@@ -334,6 +337,8 @@ fn base(e: &Element, interval: bool) -> R<Base> {
         }
         Some(3) => Base::Timestamp,
         Some(4 | 5) => Base::Float,
+        // Without a string annotation, bytes (as DuckDB reads them).
+        Some(6) if e.logical == 0 && e.conv.is_none() => Base::Blob,
         Some(6) => Base::Text,
         Some(7) => {
             if e.conv == Some(21) && e.type_len == 12 || interval && e.type_len == 16 {
@@ -348,8 +353,136 @@ fn base(e: &Element, interval: bool) -> R<Base> {
     })
 }
 
+/// A schema element with its children (indices into the flat schema).
+pub(crate) struct Node {
+    el: usize,
+    kids: Vec<Node>,
+    /// The dotted path from the top-level column (for sqlc's intervals).
+    path: String,
+}
+
+fn tree(s: &[Element], pos: &mut usize, prefix: &str) -> R<Node> {
+    let el = *pos;
+    let e = s.get(el).ok_or("truncated schema")?;
+    *pos += 1;
+    let path = if prefix.is_empty() {
+        e.name.clone()
+    } else {
+        format!("{prefix}.{}", e.name)
+    };
+    let mut kids = vec![];
+    for _ in 0..e.children {
+        kids.push(tree(s, pos, &path)?);
+    }
+    Ok(Node { el, kids, path })
+}
+
+/// How a (group) node is to be read; shared with the runtime's reader.
+pub enum Shape<'n> {
+    Leaf,
+    /// The element node, and whether the repeated node is the element itself.
+    List(&'n Node, bool),
+    /// The repeated key_value group's key and value nodes.
+    Map(&'n Node, Option<&'n Node>),
+    Struct,
+}
+
+fn is_list(e: &Element) -> bool {
+    e.logical == 3 || e.conv == Some(3)
+}
+
+fn is_map(e: &Element) -> bool {
+    e.logical == 2 || matches!(e.conv, Some(1 | 2))
+}
+
+/// The shape of a node, after the backward-compatibility rules of the
+/// Parquet LIST and MAP specs. `top`: the node is not itself the
+/// repeated child of a LIST or MAP.
+fn shape<'n>(s: &[Element], n: &'n Node) -> R<Shape<'n>> {
+    let e = &s[n.el];
+    if n.kids.is_empty() {
+        return Ok(Shape::Leaf);
+    }
+    if is_list(e) {
+        let [r] = n.kids.as_slice() else {
+            return Err("a LIST group must have one child".into());
+        };
+        let re = &s[r.el];
+        if re.rep != 2 {
+            return Err("a LIST's child must be repeated".into());
+        }
+        // Two-level lists: the repeated node is the element.
+        let two = r.kids.is_empty()
+            || r.kids.len() > 1
+            || re.name == "array"
+            || re.name == format!("{}_tuple", e.name);
+        return Ok(if two {
+            Shape::List(r, true)
+        } else {
+            Shape::List(&r.kids[0], false)
+        });
+    }
+    if is_map(e) {
+        let [r] = n.kids.as_slice() else {
+            return Err("a MAP group must have one child".into());
+        };
+        let (k, v) = match r.kids.as_slice() {
+            [k] => (k, None),
+            [k, v] => (k, Some(v)),
+            _ => return Err("a MAP's key_value group must have a key and a value".into()),
+        };
+        return Ok(Shape::Map(k, v));
+    }
+    Ok(Shape::Struct)
+}
+
+/// The sqlc type of a nested column (or member). A repeated node that is
+/// not part of a LIST or MAP is a list of its (required) self.
+fn nested_base(s: &[Element], n: &Node, repeated_list: bool, iv: &[String]) -> R<Base> {
+    let e = &s[n.el];
+    if repeated_list && e.rep == 2 {
+        let t = nested_base(s, n, false, iv)?;
+        return Ok(Base::list(Ty::new(t, true)));
+    }
+    let member = |m: &Node| -> R<Ty> { Ok(Ty::new(nested_base(s, m, true, iv)?, true)) };
+    Ok(match shape(s, n)? {
+        Shape::Leaf => base(e, iv.contains(&n.path))?,
+        Shape::List(el, two) => {
+            if two {
+                // The repeated node itself, read once per element.
+                Base::list(Ty::new(nested_base(s, el, false, iv)?, true))
+            } else {
+                Base::list(member(el)?)
+            }
+        }
+        Shape::Map(k, v) => {
+            let kt = nested_base(s, k, true, iv)?;
+            if kt.is_nested() {
+                return Err("MAP keys of nested types are not supported".into());
+            }
+            let vt = match v {
+                Some(v) => member(v)?,
+                None => Ty::new(Base::Null, true),
+            };
+            Base::map_of(Ty::non_null(kt), vt)
+        }
+        Shape::Struct => Base::struct_of(
+            n.kids
+                .iter()
+                .map(|k| Ok((s[k.el].name.clone(), member(k)?)))
+                .collect::<R<Vec<_>>>()?,
+        ),
+    })
+}
+
 /// The schema of a Parquet file, from its footer.
 pub fn infer_schema(path: &Path) -> Result<Schema, String> {
+    schema_required(path).map(|s| s.0)
+}
+
+/// The schema of a Parquet file, and per column whether it is REQUIRED
+/// (how sqlc keeps a NOT NULL constraint of a table).
+pub fn schema_required(path: &Path) -> Result<(Schema, Vec<bool>), String> {
     let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
     let mut f = std::fs::File::open(path).map_err(|e| err(&e))?;
     let len = f.metadata().map_err(|e| err(&e))?.len();
@@ -380,6 +513,7 @@ pub fn infer_schema(path: &Path) -> Result<Schema, String> {
     }
     // Top-level columns: walk the flattened tree, counting leaves.
     let mut cols = vec![];
+    let mut required = vec![];
     let mut pos = 1;
     let mut leaf = 0;
     fn leaves(s: &[Element], pos: &mut usize) -> R<usize> {
@@ -398,14 +532,14 @@ pub fn infer_schema(path: &Path) -> Result<Schema, String> {
         let start = pos;
         let n = leaves(&ft.schema, &mut pos).map_err(|e| err(&e))?;
         let e = &ft.schema[start];
-        if e.children > 0 || e.rep == 2 {
-            return Err(err(&format!(
-                "column `{}` is nested (LIST, STRUCT or MAP), which is not supported yet",
-                e.name
-            )));
+        let b = if e.children > 0 || e.rep == 2 {
+            let mut p = start;
+            let t = tree(&ft.schema, &mut p, "").map_err(|e| err(&e))?;
+            nested_base(&ft.schema, &t, true, &ft.interval_cols)
+        } else {
+            base(e, ft.interval_cols.contains(&e.name))
         }
-        let b = base(e, ft.interval_cols.contains(&e.name))
-            .map_err(|m| err(&format!("column `{}`: {m}", e.name)))?;
+        .map_err(|m| err(&format!("column `{}`: {m}", e.name)))?;
         // OPTIONAL, unless every row group records zero NULLs.
         let nullable = e.rep == 1
             && (ft.null_counts.is_empty()
@@ -417,10 +551,14 @@ pub fn infer_schema(path: &Path) -> Result<Schema, String> {
             name: e.name.clone(),
             ty: Ty::new(b, nullable),
         });
+        required.push(e.rep == 0);
         leaf += n;
     }
-    Ok(Schema {
-        cols,
-        order: vec![],
-    })
+    Ok((
+        Schema {
+            cols,
+            order: vec![],
+        },
+        required,
+    ))
 }

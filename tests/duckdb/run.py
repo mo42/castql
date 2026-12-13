@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """DuckDB conformance harness for sqlc.
 
-Runs every query of a corpus through sqlc (as models of one project) and
+Runs every query of a corpus through sqlc (as queries of one project) and
 through DuckDB (as views), then compares the results.
 
     pip install duckdb
@@ -13,6 +13,25 @@ Corpus format (tests/duckdb/corpus/*.sql):
     SELECT ...
     <blank line>
 
+`$HTTP` in a query is the URL of a local web server serving the project
+directory; it also serves `s3://<dir>/<file>` (path style, unsigned).
+
+`$PG` is the connection string of a private PostgreSQL server (started if
+`initdb` is installed, with tests/duckdb/pg_seed.sql loaded; otherwise
+queries using it are skipped). `$MY` likewise is a private MariaDB server's
+connection string (database `shop`, tests/duckdb/my_seed.sql loaded; needs
+`mariadb-install-db`, `mariadbd` and `mariadb`). A query may start with
+`ATTACH` statements; DuckDB runs each once, before the query. A query may
+also be a script: statements writing tables (CREATE TABLE, INSERT, UPDATE,
+DELETE, ...) before its final SELECT, which DuckDB runs once, in order (an
+error in one of them is the query's error). Tables live on in DuckDB, so
+every script names its own.
+
+seeds/files/shop.duckdb is a DuckDB database made from
+tests/duckdb/duckdb_seed.sql. sqlc reads it through libduckdb: the one in
+`SQLC_LIBDUCKDB` or the system's, else this Python module's own library
+(with libpython preloaded, which it needs).
+
 `ordered` compares row order (otherwise rows are compared as multisets),
 `error` expects both engines to reject the query, `xfail` marks a known
 divergence (reported as XFAIL, or XPASS once it is fixed). Queries can reference
@@ -23,7 +42,15 @@ query DuckDB accepts: the roadmap); ERROR-MISMATCH (one engine errors).
 Exit status is 1 if anything FAILs.
 """
 import argparse
+import atexit
 import csv
+import ctypes.util
+import socket
+import functools
+import http.server
+import threading
+import urllib.parse
+import getpass
 import glob
 import math
 import os
@@ -32,7 +59,9 @@ import shutil
 import struct
 import subprocess
 import sys
+import sysconfig
 import tempfile
+import time
 
 # TIMESTAMP WITH TIME ZONE values are shown in the session time zone: pin
 # both engines to one with daylight saving time (before DuckDB loads ICU).
@@ -118,6 +147,100 @@ def parquet_text(db, path, types):
     return out
 
 
+def start_postgres(tmp):
+    """A private PostgreSQL server (Unix socket only), or None."""
+    if not (shutil.which("initdb") and shutil.which("pg_ctl") and shutil.which("psql")):
+        return None
+    data, sock = os.path.join(tmp, "pgdata"), os.path.join(tmp, "pgsock")
+    os.makedirs(sock)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    subprocess.run(["initdb", "-D", data, "-U", "postgres", "-A", "trust", "-E", "UTF8", "--locale=C.UTF-8"],
+                   check=True, **quiet)
+    opts = f"-c listen_addresses='' -c unix_socket_directories={sock} -p {port} -c fsync=off"
+    subprocess.run(["pg_ctl", "-D", data, "-o", opts, "-l", os.path.join(tmp, "pg.log"), "-w", "start"],
+                   check=True, **quiet)
+    atexit.register(lambda: subprocess.run(["pg_ctl", "-D", data, "-m", "immediate", "stop"], **quiet))
+    conn = f"host={sock} port={port} user=postgres dbname=postgres"
+    subprocess.run(["psql", "-q", "-v", "ON_ERROR_STOP=1", "-f", os.path.join(HERE, "pg_seed.sql"), conn],
+                   check=True, **quiet)
+    return conn
+
+
+def start_mysql(tmp):
+    """A private MariaDB server (Unix socket only), or None."""
+    tools = ["mariadb-install-db", "mariadbd", "mariadb"]
+    if not all(shutil.which(t) for t in tools):
+        return None
+    data, sock = os.path.join(tmp, "data"), os.path.join(tmp, "sock")
+    quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    env = dict(os.environ, TZ="UTC")
+    subprocess.run(["mariadb-install-db", "--no-defaults", f"--datadir={data}", "--auth-root-authentication-method=normal",
+                    "--skip-test-db", f"--user={getpass.getuser()}"], check=True, env=env, **quiet)
+    proc = subprocess.Popen(["mariadbd", "--no-defaults", f"--datadir={data}", f"--socket={sock}", "--skip-networking",
+                             f"--pid-file={os.path.join(tmp, 'pid')}", f"--log-error={os.path.join(tmp, 'err.log')}"],
+                            env=env, **quiet)
+
+    def stop():
+        proc.terminate()
+        try:
+            proc.wait(30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    atexit.register(stop)
+    client = ["mariadb", "--no-defaults", "-S", sock, "-u", "root"]
+    for _ in range(200):
+        if os.path.exists(sock) and subprocess.run(client + ["-e", "SELECT 1"], **quiet).returncode == 0:
+            break
+        time.sleep(0.1)
+    subprocess.run(client + ["-e", "CREATE DATABASE shop CHARACTER SET utf8mb4"], check=True, **quiet)
+    with open(os.path.join(HERE, "my_seed.sql")) as f:
+        subprocess.run(client + ["shop"], stdin=f, check=True, **quiet)
+    return f"host=localhost user=root database=shop socket={sock}"
+
+
+def libduckdb_env():
+    """Environment for sqlc to find libduckdb (see the module docstring)."""
+    if os.environ.get("SQLC_LIBDUCKDB") or ctypes.util.find_library("duckdb"):
+        return {}
+    lib = glob.glob(os.path.join(os.path.dirname(duckdb.__file__), "..", "_duckdb*.so"))
+    lib += glob.glob(os.path.join(os.path.dirname(duckdb.__file__), "_duckdb*.so"))
+    pylib = os.path.join(sysconfig.get_config_var("LIBDIR") or "", sysconfig.get_config_var("INSTSONAME") or "")
+    if not lib or not os.path.isfile(pylib):
+        return {}
+    pre = os.environ.get("LD_PRELOAD", "")
+    return {"SQLC_LIBDUCKDB": os.path.abspath(lib[0]), "LD_PRELOAD": f"{pylib} {pre}".strip()}
+
+
+def split_statements(sql):
+    """The statements of a query, split at semicolons outside quotes."""
+    out, cur, quote = [], [], None
+    for ch in sql:
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "'\"":
+            quote = ch
+        elif ch == ";":
+            out.append("".join(cur).strip())
+            cur = []
+            continue
+        cur.append(ch)
+    out.append("".join(cur).strip())
+    return [s for s in out if s]
+
+
+def split_attach(sql):
+    """A query's leading ATTACH statements, its script statements and its
+    final SELECT."""
+    stmts = split_statements(sql)
+    attach = [s for s in stmts[:-1] if re.match(r"ATTACH\b", s, re.I)]
+    script = [s for s in stmts[:-1] if not re.match(r"ATTACH\b", s, re.I)]
+    return attach, script, stmts[-1]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sqlc", default=os.path.join(REPO, "target/debug/sqlc"))
@@ -131,12 +254,89 @@ def main():
         queries = [q for q in queries if args.filter in q["name"]]
     proj = tempfile.mkdtemp(prefix="sqlc-duckdb-")
     shutil.copytree(os.path.join(HERE, "seeds"), os.path.join(proj, "seeds"))
-    os.makedirs(os.path.join(proj, "models"))
+    with duckdb.connect(os.path.join(proj, "seeds", "files", "shop.duckdb")) as con:
+        with open(os.path.join(HERE, "duckdb_seed.sql")) as f:
+            con.execute(f.read())
+    os.makedirs(os.path.join(proj, "queries"))
+    pg = None
+    if any("$PG" in q["sql"] for q in queries):
+        pg_dir = tempfile.mkdtemp(prefix="sqlc-pg-")
+        atexit.register(lambda: shutil.rmtree(pg_dir, ignore_errors=True))
+        pg = start_postgres(pg_dir)
+        if pg is None:
+            skipped = [q["name"] for q in queries if "$PG" in q["sql"]]
+            print(f"skipping {len(skipped)} PostgreSQL queries: initdb, pg_ctl or psql is not installed")
+            queries = [q for q in queries if "$PG" not in q["sql"]]
+    my = None
+    if any("$MY" in q["sql"] for q in queries):
+        my_dir = tempfile.mkdtemp(prefix="sqlc-my-")
+        atexit.register(lambda: shutil.rmtree(my_dir, ignore_errors=True))
+        my = start_mysql(my_dir)
+        if my is None:
+            skipped = [q["name"] for q in queries if "$MY" in q["sql"]]
+            print(f"skipping {len(skipped)} MySQL queries: mariadb-install-db, mariadbd or mariadb is not installed")
+            queries = [q for q in queries if "$MY" not in q["sql"]]
+
+    # Remote sources: a local web server for http:// and (path-style) s3://.
+    class Quiet(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            # S3 ListObjectsV2 (`GET /bucket?list-type=2&prefix=...`), two
+            # keys a page so that continuation tokens are used.
+            url = urllib.parse.urlsplit(self.path)
+            q = urllib.parse.parse_qs(url.query)
+            if q.get("list-type") != ["2"]:
+                return super().do_GET()
+            bucket = urllib.parse.unquote(url.path.strip("/"))
+            prefix = q.get("prefix", [""])[0]
+            start = int(q.get("continuation-token", ["0"])[0])
+            root = os.path.join(proj, bucket)
+            keys = sorted(
+                os.path.relpath(os.path.join(d, f), root).replace(os.sep, "/")
+                for d, _, fs in os.walk(root)
+                for f in fs
+            )
+            keys = [k for k in keys if k.startswith(prefix)]
+            page = keys[start : start + 2]
+            more = start + 2 < len(keys)
+            enc = q.get("encoding-type") == ["url"]
+            xml = ['<?xml version="1.0" encoding="UTF-8"?>',
+                   '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">',
+                   f"<Name>{bucket}</Name><Prefix>{prefix}</Prefix><KeyCount>{len(page)}</KeyCount>",
+                   f"<MaxKeys>2</MaxKeys><IsTruncated>{'true' if more else 'false'}</IsTruncated>"]
+            if more:
+                xml.append(f"<NextContinuationToken>{start + 2}</NextContinuationToken>")
+            for k in page:
+                size = os.path.getsize(os.path.join(root, k))
+                name = urllib.parse.quote(k, safe="/") if enc else k.replace("&", "&amp;").replace("<", "&lt;")
+                xml.append(f"<Contents><Key>{name}</Key><LastModified>2024-01-01T00:00:00.000Z</LastModified>"
+                           f'<ETag>"0"</ETag><Size>{size}</Size><StorageClass>STANDARD</StorageClass></Contents>')
+            xml.append("</ListBucketResult>")
+            body = "".join(xml).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/xml")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=proj))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    host = f"127.0.0.1:{server.server_address[1]}"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("AWS_")}
+    env["AWS_ENDPOINT_URL"] = f"http://{host}"
+    env.update(libduckdb_env())
     for q in queries:
-        with open(os.path.join(proj, "models", q["name"] + ".sql"), "w") as f:
+        q["sql"] = q["sql"].replace("$HTTP", f"http://{host}")
+        if pg:
+            q["sql"] = q["sql"].replace("$PG", pg)
+        if my:
+            q["sql"] = q["sql"].replace("$MY", my)
+        with open(os.path.join(proj, "queries", q["name"] + ".sql"), "w") as f:
             f.write(q["sql"] + "\n")
 
-    run = subprocess.run([args.sqlc, "run", "--portable", "-p", proj], capture_output=True, text=True)
+    run = subprocess.run([args.sqlc, "run", "--portable", "-p", proj], capture_output=True, text=True, env=env)
     errors = {}
     lines = (run.stdout + "\n" + run.stderr).splitlines()
     for i, line in enumerate(lines):
@@ -151,6 +351,10 @@ def main():
 
     os.chdir(proj)  # relative CSV paths resolve against the project root
     db = duckdb.connect()
+    db.execute(
+        f"SET s3_endpoint='{host}'; SET s3_use_ssl=false; SET s3_url_style='path'; "
+        "SET s3_region='us-east-1'; SET s3_access_key_id=''; SET s3_secret_access_key=''"
+    )
     for path in sorted(glob.glob(os.path.join(proj, "seeds", "*.csv"))):
         name = os.path.splitext(os.path.basename(path))[0]
         header = next(csv.reader(open(path, newline="")))
@@ -164,11 +368,19 @@ def main():
         name = os.path.splitext(os.path.basename(path))[0]
         db.execute(f"CREATE VIEW {name} AS SELECT * FROM read_parquet('{path}')")
 
+    attached = set()
     counts = {"PASS": 0, "FAIL": 0, "UNSUPPORTED": 0, "ERROR-MISMATCH": 0, "XFAIL": 0, "XPASS": 0}
     for q in queries:
         name, sql, flags = q["name"], q["sql"], q["flags"]
         types = []
         try:
+            attach, script, sql = split_attach(sql)
+            for a in attach:
+                if a not in attached:
+                    db.execute(a)
+                    attached.add(a)
+            for s in script:
+                db.execute(s)
             types = [str(t) for t in db.sql(sql).types]
             # DuckDB's own text rendering of every value.
             rows = db.execute(f"SELECT CAST(COLUMNS(*) AS VARCHAR) FROM ({sql})").fetchall()
@@ -186,7 +398,7 @@ def main():
                 for r in list(csv.reader(open(out + ".csv", newline="")))[1:]
             ]
         elif ours_err is None and os.path.exists(out + ".parquet"):
-            # Models that other models read are written as Parquet; reading
+            # Queries that other queries read are written as Parquet; reading
             # them with DuckDB also checks that the files are valid.
             ours = [
                 tuple(cell(v, t) for v, t in zip(r, types or ["VARCHAR"] * len(r)))
@@ -205,7 +417,7 @@ def main():
                 status, detail = "ERROR-MISMATCH", f"DuckDB: {duck_err}; sqlc succeeded"
             else:
                 status, detail = "ERROR-MISMATCH", f"expected an error; sqlc: {ours_err}"
-        elif ours_err and ours_err[1].startswith("models/"):
+        elif ours_err and ours_err[1].startswith("queries/"):
             status, detail = "UNSUPPORTED", ours_err[1][:160]
         elif ours_err:
             status, detail = "ERROR-MISMATCH", f"sqlc failed at runtime: {ours_err[1][:160]}"
@@ -225,6 +437,7 @@ def main():
         f"{counts['FAIL']} fail, {counts['UNSUPPORTED']} unsupported, {counts['ERROR-MISMATCH']} error mismatches, "
         f"{counts['XFAIL']} known divergences (xfail), {counts['XPASS']} xpass"
     )
+    server.shutdown()
     if args.keep:
         print(f"project kept at {proj}")
     else:

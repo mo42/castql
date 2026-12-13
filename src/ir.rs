@@ -58,7 +58,7 @@ pub enum Func {
     Add,
     Sub,
     Mul,
-    /// `/`: always floating-point division (DuckDB semantics).
+    /// `/`: always floating-point division.
     Div,
     /// `//`: integer division.
     IntDiv,
@@ -124,6 +124,21 @@ pub enum Func {
     RtVar(&'static str),
     /// TRUNC of a DECIMAL.
     TruncDec,
+    /// A STRUCT's field (by position).
+    Field(usize),
+    /// `list_transform(l, lambda x[, i]: body)` & co: args are (list, body
+    /// [, initial]); the parameters are columns that only the body sees
+    /// (NO_COL if absent): (x, index) or, for reduce, (acc, x, index).
+    Lambda(LambdaKind, [ColId; 3]),
+}
+
+pub const NO_COL: ColId = usize::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LambdaKind {
+    Transform,
+    Filter,
+    Reduce,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -411,6 +426,14 @@ pub enum Plan {
         cols: Vec<ColId>,
         sets: Vec<Vec<Expr>>,
     },
+    /// UNNEST: every input row once per element of the longest of `lists`
+    /// (none for NULL or empty lists), as the input's columns plus `cols`:
+    /// column i is element k of list i, or NULL past its end.
+    Unnest {
+        input: Box<Plan>,
+        cols: Vec<ColId>,
+        lists: Vec<Expr>,
+    },
     /// Output: left columns, then right columns. Columns of a side that
     /// can be NULL-extended by an outer join (the right side of LEFT, the
     /// left side of RIGHT, both for FULL) are re-exposed under new, nullable
@@ -506,7 +529,7 @@ impl Plan {
             | Plan::Distinct { input } => input.output(),
             Plan::Project { exprs, .. } => exprs.iter().map(|e| e.0).collect(),
             Plan::Range { col, .. } => vec![*col],
-            Plan::Expand { input, cols, .. } => {
+            Plan::Expand { input, cols, .. } | Plan::Unnest { input, cols, .. } => {
                 let mut o = input.output();
                 o.extend(cols.iter().copied());
                 o
@@ -564,6 +587,12 @@ impl Expr {
                 out.insert(*c);
             }
             ExprKind::Lit(_) => {}
+            ExprKind::Call(Func::Lambda(_, ps), args) => {
+                // The parameters are bound inside the call.
+                let mut inner = BTreeSet::new();
+                args.iter().for_each(|a| a.cols(&mut inner));
+                out.extend(inner.into_iter().filter(|c| !ps.contains(c)));
+            }
             ExprKind::Call(_, args) => args.iter().for_each(|a| a.cols(out)),
             ExprKind::Case(whens, els) => {
                 for (c, r) in whens {
@@ -637,6 +666,7 @@ pub fn visit_plans(p: &Plan, f: &mut dyn FnMut(&Plan)) {
         Plan::Filter { input, .. }
         | Plan::Project { input, .. }
         | Plan::Expand { input, .. }
+        | Plan::Unnest { input, .. }
         | Plan::Aggregate { input, .. }
         | Plan::Sort { input, .. }
         | Plan::Ordered { input, .. }
@@ -688,6 +718,10 @@ pub fn visit_exprs(p: &Plan, f: &mut dyn FnMut(&Expr)) {
             sets.iter().flatten().for_each(|e| f(e));
             visit_exprs(input, f);
         }
+        Plan::Unnest { input, lists, .. } => {
+            lists.iter().for_each(|e| f(e));
+            visit_exprs(input, f);
+        }
         Plan::Range { args, .. } => args.iter().for_each(|e| f(e)),
         Plan::Sort { input, .. }
         | Plan::Ordered { input, .. }
@@ -715,13 +749,69 @@ pub fn reads_any(p: &Plan, cols: &BTreeSet<ColId>) -> bool {
 }
 
 pub struct Source {
-    /// A local path, relative to the project root.
-    pub path: String,
+    /// The files or glob patterns (relative to the project root); the
+    /// patterns are expanded when the program runs.
+    pub files: Vec<String>,
     pub format: crate::source::Format,
+    /// The columns read (with the `filename` column, if any).
     pub schema: Schema,
+    /// Per column of `schema`: how the reader finds it.
+    pub lookup: Vec<ColLookup>,
+    pub csv: crate::source::CsvOpts,
+    /// Columns missing from a file are NULL (`union_by_name`).
+    pub union_by_name: bool,
+    /// The table, for a database.
+    pub table: String,
+    /// What to read of an Excel workbook.
+    pub xlsx: Option<crate::xlsx::Layout>,
+    pub json: Option<crate::json::Layout>,
+    /// "auto" (by extension), "none", "gzip" or "zstd".
+    pub compression: String,
+    /// What to read of a PostgreSQL or MySQL database (`files[0]` is the
+    /// connection string).
+    pub db: Option<crate::postgres::Layout>,
+    /// A table its query's script writes (see dml.rs): the file is the one
+    /// the script's table `slot` holds when the program reads it.
+    pub slot: Option<usize>,
 }
 
-/// A bound and planned model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ColLookup {
+    /// By the file's column name.
+    Name(String),
+    /// By position (CSV without a header, or with `columns=`).
+    Index(usize),
+    /// The file's path (`filename=true`).
+    FileName,
+    /// A Hive partition value: `key=value` in the file's path.
+    Hive(String),
+}
+
+impl Source {
+    /// A display name.
+    pub fn path(&self) -> String {
+        self.files.join(", ")
+    }
+
+    /// Whether the files are only known when the program runs.
+    pub fn multi(&self) -> bool {
+        if matches!(
+            self.format,
+            crate::source::Format::Postgres
+                | crate::source::Format::Mysql
+                | crate::source::Format::DuckDb
+        ) {
+            return false;
+        }
+        self.files.len() > 1
+            || self
+                .files
+                .iter()
+                .any(|f| crate::source::has_glob(f) || crate::source::has_remote_glob(f))
+    }
+}
+
+/// A bound and planned query.
 pub struct Program {
     pub cols: Vec<ColInfo>,
     pub sources: Vec<Source>,
@@ -729,6 +819,18 @@ pub struct Program {
     pub root: Plan,
     /// Output column names; types and ids are `root.output()`.
     pub names: Vec<String>,
+    /// The program writes a table of a script (see dml.rs).
+    pub write: Option<WriteOut>,
+}
+
+/// How a script's statement writes its table: the output's last column is a
+/// BOOLEAN flag, not written, that marks the rows the statement affected.
+#[derive(Clone, Debug)]
+pub struct WriteOut {
+    /// DELETE: flagged rows are left out (the others are kept).
+    pub skip_flagged: bool,
+    /// Per written column: whether it may hold NULL (no NOT NULL constraint).
+    pub nullable: Vec<bool>,
 }
 
 impl Program {
@@ -963,7 +1065,7 @@ impl Program {
         let line = match p {
             Plan::Scan { source, cols: c } => format!(
                 "Scan {} [{}]",
-                self.sources[*source].path,
+                self.sources[*source].path(),
                 cols(&c.iter().map(|x| x.1).collect::<Vec<_>>())
             ),
             Plan::Values { rows, cols: c } => format!("Values {} row(s) [{}]", rows.len(), cols(c)),
@@ -994,6 +1096,18 @@ impl Program {
                 },
                 self.c(*col),
                 args.iter()
+                    .map(|e| self.show_expr(e))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Plan::Unnest { cols, lists, .. } => format!(
+                "Unnest [{}] lists=[{}]",
+                cols.iter()
+                    .map(|c| self.c(*c))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                lists
+                    .iter()
                     .map(|e| self.show_expr(e))
                     .collect::<Vec<_>>()
                     .join(", ")
@@ -1124,6 +1238,7 @@ impl Program {
             Plan::Filter { input, .. }
             | Plan::Project { input, .. }
             | Plan::Expand { input, .. }
+            | Plan::Unnest { input, .. }
             | Plan::Aggregate { input, .. }
             | Plan::Sort { input, .. }
             | Plan::Ordered { input, .. }

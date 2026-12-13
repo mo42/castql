@@ -1,5 +1,7 @@
 // sqlc runtime: the out-of-line part (see sqlc_runtime.hpp).
 #include "sqlc_runtime.hpp"
+#include <cerrno>
+#include <cstring>
 #include <ctime>
 #include <mutex>
 #include <fcntl.h>
@@ -8,6 +10,11 @@
 #endif
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <dirent.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <map>
+extern char** environ;
 #include <unistd.h>
 
 namespace sqlc {
@@ -22,12 +29,134 @@ void set_args(int argc, char** argv) {
   g_argv = argv;
 }
 
+void reserve_static_tls() {
+#ifdef __linux__
+  // libpq (through Kerberos and SELinux) needs more static TLS than a
+  // static program keeps for dlopen; glibc reads the tunable only when a
+  // program starts, so the program starts again with it.
+  const char* t = ::getenv("GLIBC_TUNABLES");
+  if (!g_argv || (t && std::strstr(t, "glibc.rtld.optional_static_tls")))
+    return;
+  std::string v = t && *t ? std::string(t) + ":" : std::string();
+  v += "glibc.rtld.optional_static_tls=16384";
+  ::setenv("GLIBC_TUNABLES", v.c_str(), 1);
+  ::execv("/proc/self/exe", g_argv);
+  // If that fails, go on: loading libpq may still work.
+#endif
+}
+
+// ---------------------------------------------------------------- scripts
+
+static Script* g_script = nullptr;
+
+Script::Script(std::vector<std::pair<std::string, std::string>> tables) {
+  for (auto& [path, name] : tables) {
+    struct stat st;
+    bool e = ::stat(path.c_str(), &st) == 0;
+    t_.push_back(Table{path, name, path, "", e, e, {}});
+  }
+  g_script = this;
+}
+
+Script::~Script() {
+  if (g_script == this)
+    g_script = nullptr;
+}
+
+bool Script::create(size_t t, bool replace, bool if_not_exists) {
+  Table& x = t_[t];
+  if (x.exists) {
+    if (if_not_exists)
+      return false;
+    if (!replace)
+      fail("Catalog Error: Table with name \"" + x.name + "\" already exists!");
+  }
+  return true;
+}
+
+void Script::need(size_t t) {
+  if (!t_[t].exists)
+    fail("Catalog Error: Table with name " + t_[t].name + " does not exist!");
+}
+
+const char* Script::stage(size_t t, size_t step) {
+  // `dir/.name.sN.ext`: hidden, with the file's extension (its format).
+  Table& x = t_[t];
+  size_t slash = x.path.rfind('/');
+  std::string dir = slash == std::string::npos ? "" : x.path.substr(0, slash + 1);
+  std::string base = x.path.substr(dir.size());
+  size_t dot = base.rfind('.');
+  std::string ext = dot == std::string::npos ? "" : base.substr(dot);
+  std::string stem = base.substr(0, base.size() - ext.size());
+  x.pending = dir + "." + stem + ".s" + std::to_string(step) + ext;
+  return x.pending.c_str();
+}
+
+void Script::staged(size_t t) {
+  Table& x = t_[t];
+  x.cur = x.pending;
+  x.exists = true;
+  x.staged.push_back(x.pending);
+}
+
+void Script::drop(size_t t, bool if_exists) {
+  Table& x = t_[t];
+  if (!x.exists) {
+    if (!if_exists)
+      fail("Catalog Error: Table with name " + x.name + " does not exist!");
+    return;
+  }
+  x.exists = false;
+  x.cur = x.path;
+}
+
+void Script::commit() {
+  for (Table& x : t_) {
+    if (x.exists && x.cur != x.path) {
+      if (::rename(x.cur.c_str(), x.path.c_str()) != 0)
+        fail(x.path + ": " + std::strerror(errno));
+    } else if (!x.exists && x.existed) {
+      if (::unlink(x.path.c_str()) != 0 && errno != ENOENT)
+        fail(x.path + ": " + std::strerror(errno));
+    }
+    for (const std::string& s : x.staged)
+      if (!(x.exists && s == x.cur))
+        ::unlink(s.c_str());
+    if (x.exists)
+      x.cur = x.path;
+    x.existed = x.exists;
+    x.staged.clear();
+  }
+}
+
+void Script::abandon() {
+  for (Table& x : t_) {
+    for (const std::string& s : x.staged)
+      ::unlink(s.c_str());
+    if (!x.pending.empty())
+      ::unlink(x.pending.c_str());
+  }
+}
+
+const char* Script::path(size_t t) const {
+  const Table& x = t_[t];
+  if (!x.exists)
+    fail("Catalog Error: Table with name " + x.name + " does not exist!");
+  return x.cur.c_str();
+}
+
+const char* table_path(size_t t) {
+  return g_script->path(t);
+}
+
 void retry_sequential(const std::string& why) {
   if (threads() > 1 && g_argv) {
     // Replaces the whole process (all threads); outputs are reopened.
     ::setenv("SQLC_THREADS", "1", 1);
     ::execv("/proc/self/exe", g_argv);
   }
+  if (g_script)
+    g_script->abandon();
   std::fprintf(stderr, "error: %s\n", why.c_str());
   std::fflush(nullptr);
   std::_Exit(1);
@@ -36,6 +165,8 @@ void retry_sequential(const std::string& why) {
 void fail(const std::string& msg) {
   if (Speculative::on)
     retry_sequential(msg);
+  if (g_script)
+    g_script->abandon();
   std::fprintf(stderr, "error: %s\n", msg.c_str());
   // Other threads may still run: no exit handlers or destructors.
   std::fflush(nullptr);
@@ -133,7 +264,7 @@ static size_t format_double_fast(double v, char* buf) {
   return size_t(o - buf);
 }
 
-// Shortest round-trip text of v, as DuckDB prints a DOUBLE: fixed notation
+// Shortest round-trip text of v, as a DOUBLE prints: fixed notation
 // when it is no longer than scientific, with ".0" on whole numbers.
 size_t format_double(double v, char* buf, size_t cap) {
   if (size_t n = format_double_fast(v, buf))
@@ -807,7 +938,7 @@ bool parse_timestamptz(std::string_view s, TimestampTz& out) {
 }
 
 std::string strftime_f::operator()(TimestampTz t, std::string_view f) const {
-  // Without %z / %Z, DuckDB formats the UTC time.
+  // Without %z / %Z, the UTC time is formatted.
   if (f.find("%z") == f.npos && f.find("%Z") == f.npos)
     return (*this)(Timestamp(t.micros), f);
   int32_t off = zone_offset(local_zone(), floordiv(t.micros, MICROS_PER_SEC));
@@ -869,6 +1000,89 @@ Timestamp at_zone_f::operator()(std::string_view z, TimestampTz t) const {
 
 TimestampTz at_zone_f::operator()(std::string_view z, Timestamp t) const {
   return TimestampTz(zone_utc(zone_or_fail(z), t.micros));
+}
+
+TimeTz at_zone_f::operator()(std::string_view z, TimeTz t) const {
+  const Zone& zone = zone_or_fail(z);
+  int32_t off = zone_offset(zone, floordiv(query_start().micros, MICROS_PER_SEC));
+  int64_t us = (t.utc() + int64_t(off) * MICROS_PER_SEC) % MICROS_PER_DAY;
+  return TimeTz(us < 0 ? us + MICROS_PER_DAY : us, off);
+}
+
+TimestampTz time_bucket_zone_f::operator()(const Interval& w, TimestampTz t, std::string_view z) const {
+  const Zone& zone = zone_or_fail(z);
+  if (w.months == 0 && w.days == 0 && w.micros > 0) {
+    const int64_t origin = zone_utc(zone, int64_t(10961) * MICROS_PER_DAY); // 2000-01-03
+    return TimestampTz(origin + floordiv(t.micros - origin, w.micros) * w.micros);
+  }
+  Timestamp local(t.micros + int64_t(zone_offset(zone, floordiv(t.micros, MICROS_PER_SEC))) * MICROS_PER_SEC);
+  return TimestampTz(zone_utc(zone, time_bucket_f{}(w, local).micros));
+}
+
+TimeTz timetz_of(TimestampTz t) {
+  int32_t off = local_offset(t);
+  return TimeTz(ts_time(Timestamp(t.micros + int64_t(off) * MICROS_PER_SEC)), off);
+}
+
+std::string to_text(TimeTz t) {
+  std::string s;
+  put_time(s, t.micros);
+  int32_t o = t.offset;
+  s += o < 0 ? '-' : '+';
+  if (o < 0)
+    o = -o;
+  char buf[16];
+  std::snprintf(buf, sizeof buf, "%02d", o / 3600);
+  s += buf;
+  if (o % 3600) {
+    std::snprintf(buf, sizeof buf, ":%02d", o / 60 % 60);
+    s += buf;
+    if (o % 60) {
+      std::snprintf(buf, sizeof buf, ":%02d", o % 60);
+      s += buf;
+    }
+  }
+  return s;
+}
+
+// `[YYYY-MM-DD ]HH:MM:SS[.f][ ](Z|±HH[[:]MM[[:]SS]])`; without an offset,
+// the session time zone's today.
+bool parse_timetz(std::string_view s, TimeTz& out) {
+  s = trim_ws(s);
+  if (s.size() > 10 && s[4] == '-' && s[7] == '-' && (s[10] == ' ' || s[10] == 'T'))
+    s = trim_ws(s.substr(11));
+  size_t i = 0;
+  while (i < s.size() && (std::isdigit((unsigned char)s[i]) || s[i] == ':' || s[i] == '.'))
+    ++i;
+  Time t;
+  if (!parse_time(s.substr(0, i), t))
+    return false;
+  std::string_view z = trim_ws(s.substr(i));
+  int32_t off = 0;
+  if (z.empty()) {
+    off = local_offset(query_start());
+  } else if (z == "Z" || z == "z") {
+    off = 0;
+  } else {
+    if (z[0] != '+' && z[0] != '-')
+      return false;
+    int sign = z[0] == '-' ? -1 : 1;
+    z.remove_prefix(1);
+    int parts[3] = {0, 0, 0};
+    for (int k = 0; k < 3 && !z.empty(); ++k) {
+      if (k > 0 && z[0] == ':')
+        z.remove_prefix(1);
+      if (z.size() < 2 || !std::isdigit((unsigned char)z[0]) || !std::isdigit((unsigned char)z[1]))
+        return false;
+      parts[k] = (z[0] - '0') * 10 + (z[1] - '0');
+      z.remove_prefix(2);
+    }
+    if (!z.empty() || parts[0] > 15 || parts[1] > 59 || parts[2] > 59)
+      return false;
+    off = sign * (parts[0] * 3600 + parts[1] * 60 + parts[2]);
+  }
+  out = TimeTz(t.micros, off);
+  return true;
 }
 
 Time make_time_f::operator()(int64_t h, int64_t mi, double s) const {
@@ -1485,7 +1699,546 @@ std::string replace_f::operator()(std::string_view s, std::string_view from, std
     return r;
   }
 
-CsvReader::CsvReader(const char* path) : path_(path) {
+// ------------------------------------------------------------ nested types
+
+void nested_str(std::string& o, std::string_view s, bool always) {
+  bool quote = always || s.empty() || std::isspace(static_cast<unsigned char>(s.front())) ||
+               std::isspace(static_cast<unsigned char>(s.back())) || iequals(s, "NULL") ||
+               s.find_first_of(",:=[]{}()'\"\\") != std::string_view::npos;
+  if (!quote) {
+    o += s;
+    return;
+  }
+  o += '\'';
+  for (char c : s) {
+    if (c == '\'' || c == '\\')
+      o += '\\';
+    o += c;
+  }
+  o += '\'';
+}
+
+// ------------------------------------------------------------ file lists
+
+namespace {
+bool is_url(std::string_view s) {
+  size_t i = s.find("://");
+  if (i == std::string_view::npos || i < 2)
+    return false;
+  for (char c : s.substr(0, i))
+    if (!std::isalnum(static_cast<unsigned char>(c)) && c != '+')
+      return false;
+  return true;
+}
+
+std::string env_or(const char* k, const char* k2 = nullptr) {
+  for (const char* n : {k, k2})
+    if (n)
+      if (const char* v = std::getenv(n); v && *v)
+        return v;
+  return "";
+}
+
+std::string curl_quote(const std::string& s) {
+  std::string o = "\"";
+  for (char c : s) {
+    if (c == '"' || c == '\\')
+      o += '\\';
+    o += c;
+  }
+  return o + "\"";
+}
+
+// The URL curl fetches and a curl config with credentials (see
+// source.rs remote_request, which this mirrors).
+std::pair<std::string, std::string> remote_request(const std::string& url) {
+  size_t i = url.find("://");
+  std::string scheme = url.substr(0, i), rest = url.substr(i + 3);
+  for (char& c : scheme)
+    c = char(std::tolower(static_cast<unsigned char>(c)));
+  if (scheme == "http" || scheme == "https")
+    return {url, ""};
+  if (scheme == "gs" || scheme == "gcs")
+    return {"https://storage.googleapis.com/" + rest, ""};
+  if (scheme == "s3" || scheme == "s3a" || scheme == "s3n") {
+    size_t sl = rest.find('/');
+    if (sl == std::string::npos)
+      fail(url + ": expected s3://bucket/key");
+    std::string bucket = rest.substr(0, sl), key = rest.substr(sl + 1);
+    std::string region = env_or("AWS_REGION", "AWS_DEFAULT_REGION");
+    if (region.empty())
+      region = "us-east-1";
+    std::string ep = env_or("AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"), https;
+    if (!ep.empty()) {
+      while (!ep.empty() && ep.back() == '/')
+        ep.pop_back();
+      https = ep + "/" + bucket + "/" + key;
+    } else {
+      https = "https://" + bucket + ".s3." + region + ".amazonaws.com/" + key;
+    }
+    std::string cfg, id = env_or("AWS_ACCESS_KEY_ID"), secret = env_or("AWS_SECRET_ACCESS_KEY");
+    if (!id.empty() && !secret.empty()) {
+      cfg += "aws-sigv4 = " + curl_quote("aws:amz:" + region + ":s3") + "\n";
+      cfg += "user = " + curl_quote(id + ":" + secret) + "\n";
+      if (std::string t = env_or("AWS_SESSION_TOKEN"); !t.empty())
+        cfg += "header = " + curl_quote("x-amz-security-token: " + t) + "\n";
+    }
+    return {https, cfg};
+  }
+  fail("unsupported URL scheme in " + url + " (http, https, s3 and gs work)");
+}
+
+} // namespace
+
+int anon_file(const char* name) {
+#ifdef __linux__
+  int fd = ::memfd_create(name, 0);
+  if (fd >= 0)
+    return fd;
+#endif
+  std::string t = (env_or("TMPDIR").empty() ? std::string("/tmp") : env_or("TMPDIR")) + "/sqlc-XXXXXX";
+  int fd2 = ::mkstemp(t.data());
+  if (fd2 >= 0)
+    ::unlink(t.c_str());
+  return fd2;
+}
+
+std::string fd_path(int fd) {
+#ifdef __linux__
+  return "/proc/self/fd/" + std::to_string(fd);
+#else
+  return "/dev/fd/" + std::to_string(fd);
+#endif
+}
+
+namespace {
+// Fetches `https` (curl config `cfg`) into an anonymous file; its path
+// (/proc/self/fd/N or /dev/fd/N) stays valid for the whole run.
+std::string curl_fetch(const std::string& url, const std::string& https, const std::string& cfg) {
+  int out = anon_file("sqlc-remote");
+  int conf = anon_file("sqlc-curl");
+  if (out < 0 || conf < 0)
+    fail("cannot create a temporary file to download " + url);
+  if (::write(conf, cfg.data(), cfg.size()) != ssize_t(cfg.size()))
+    fail("cannot write a temporary file to download " + url);
+#ifdef __linux__
+  const std::string fdir = "/proc/self/fd/";
+#else
+  const std::string fdir = "/dev/fd/";
+#endif
+  std::string conf_path = fdir + std::to_string(conf);
+  std::vector<std::string> args = {"curl", "-sSfL", "--retry", "2", "-K", conf_path, "--", https};
+  std::vector<char*> argv;
+  for (auto& a : args)
+    argv.push_back(a.data());
+  argv.push_back(nullptr);
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_adddup2(&fa, out, 1);
+  pid_t pid;
+  int err = ::posix_spawnp(&pid, "curl", &fa, nullptr, argv.data(), environ);
+  posix_spawn_file_actions_destroy(&fa);
+  if (err != 0)
+    fail("IO Error: reading " + url + " needs the curl program (" + std::strerror(err) + ")");
+  int st = 0;
+  while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+  }
+  ::close(conf);
+  if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+    int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    fail("IO Error: cannot read " + url + (code == 127 ? " (the curl program is missing)" : " (curl exit status " + std::to_string(code) + ")"));
+  }
+  return fdir + std::to_string(out);
+}
+
+std::string download(const std::string& url) {
+  auto [https, cfg] = remote_request(url);
+  return curl_fetch(url, https, cfg);
+}
+
+std::string read_all(const std::string& path) {
+  std::string s;
+  int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0)
+    return s;
+  char buf[1 << 16];
+  ssize_t n;
+  while ((n = ::pread(fd, buf, sizeof buf, off_t(s.size()))) > 0)
+    s.append(buf, size_t(n));
+  ::close(fd);
+  return s;
+}
+
+std::vector<std::string> xml_values(std::string_view xml, std::string_view tag) {
+  std::string open = "<" + std::string(tag) + ">", close = "</" + std::string(tag) + ">";
+  std::vector<std::string> out;
+  size_t i = 0;
+  while ((i = xml.find(open, i)) != std::string_view::npos) {
+    size_t b = i + open.size(), e = xml.find(close, b);
+    if (e == std::string_view::npos)
+      break;
+    std::string v(xml.substr(b, e - b));
+    for (auto [from, to] : {std::pair{"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}, {"&apos;", "'"}, {"&amp;", "&"}}) {
+      for (size_t p = 0; (p = v.find(from, p)) != std::string::npos; p += std::strlen(to))
+        v.replace(p, std::strlen(from), to);
+    }
+    out.push_back(std::move(v));
+    i = e + close.size();
+  }
+  return out;
+}
+
+std::string url_encode(std::string_view s) {
+  static const char* hex = "0123456789ABCDEF";
+  std::string o;
+  for (unsigned char c : s) {
+    if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+      o += char(c);
+    } else {
+      o += '%';
+      o += hex[c >> 4];
+      o += hex[c & 15];
+    }
+  }
+  return o;
+}
+
+std::string url_decode(std::string_view s) {
+  std::string o;
+  auto h = [](char c) { return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1; };
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == '%' && i + 2 < s.size() && h(s[i + 1]) >= 0 && h(s[i + 2]) >= 0) {
+      o += char(h(s[i + 1]) * 16 + h(s[i + 2]));
+      i += 2;
+    } else {
+      o += s[i] == '+' ? ' ' : s[i];
+    }
+  }
+  return o;
+}
+} // namespace
+
+std::optional<std::string> hive_raw(std::string_view path, std::string_view key) {
+  auto q = path.find_first_of("?#");
+  if (is_url(path) && q != std::string_view::npos)
+    path = path.substr(0, q);
+  auto slash = path.rfind('/');
+  if (slash == std::string_view::npos)
+    return std::nullopt;
+  std::string_view dirs = path.substr(0, slash);
+  auto decode = [](std::string_view s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i) {
+      auto hex = [](char c) { return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1; };
+      if (s[i] == '%' && i + 2 < s.size() && hex(s[i + 1]) >= 0 && hex(s[i + 2]) >= 0) {
+        out += char(hex(s[i + 1]) * 16 + hex(s[i + 2]));
+        i += 2;
+      } else {
+        out += s[i];
+      }
+    }
+    return out;
+  };
+  std::optional<std::string> found;
+  size_t start = 0;
+  while (start <= dirs.size()) {
+    size_t end = dirs.find('/', start);
+    if (end == std::string_view::npos)
+      end = dirs.size();
+    std::string_view seg = dirs.substr(start, end - start);
+    auto eq = seg.find('=');
+    if (eq != std::string_view::npos && eq > 0 && decode(seg.substr(0, eq)) == key) {
+      std::string_view v = seg.substr(eq + 1);
+      found = v == "__HIVE_DEFAULT_PARTITION__" ? std::nullopt : std::optional<std::string>(decode(v));
+    }
+    start = end + 1;
+  }
+  return found;
+}
+
+std::string_view compression_of(std::string_view p) {
+  auto q = p.find_first_of("?#");
+  if (is_url(p) && q != std::string_view::npos)
+    p = p.substr(0, q);
+  auto ends = [&](std::string_view s) {
+    return p.size() >= s.size() && iequals(p.substr(p.size() - s.size()), s);
+  };
+  if (ends(".gz") || ends(".gzip"))
+    return "gzip";
+  if (ends(".zst") || ends(".zstd"))
+    return "zstd";
+  return "";
+}
+
+const std::string& local_file(const std::string& f, const char* compression) {
+  static std::mutex mu;
+  static std::map<std::string, std::string> files;
+  std::lock_guard<std::mutex> lock(mu);
+  const std::string key = f + '\n' + compression;
+  auto it = files.find(key);
+  if (it == files.end()) {
+    std::string p = is_url(f) ? download(f) : f;
+    std::string kind = compression;
+    if (kind == "auto")
+      kind = std::string(compression_of(f));
+    else if (kind == "none" || kind == "uncompressed")
+      kind.clear();
+    if (!kind.empty())
+      p = decompress_file(p, kind);
+    it = files.emplace(key, p).first;
+  }
+  return it->second;
+}
+
+
+namespace {
+// fnmatch-style matching of one path segment: * ? [abc] [!a-z] \x.
+bool seg_match(std::string_view p, std::string_view s) {
+  size_t pi = 0, si = 0, star = std::string_view::npos, mark = 0;
+  // A class at p[i] ('['): 1 matched, 0 not, -1 not a class; i moves past it.
+  auto cls = [&](size_t& i, char c) -> int {
+    size_t j = i + 1;
+    bool neg = j < p.size() && (p[j] == '!' || p[j] == '^');
+    if (neg)
+      ++j;
+    bool hit = false, first = true;
+    while (j < p.size() && (first || p[j] != ']')) {
+      if (j + 2 < p.size() && p[j + 1] == '-' && p[j + 2] != ']') {
+        hit |= c >= p[j] && c <= p[j + 2];
+        j += 3;
+      } else {
+        hit |= c == p[j];
+        ++j;
+      }
+      first = false;
+    }
+    if (j >= p.size())
+      return -1;
+    i = j + 1;
+    return hit != neg;
+  };
+  while (si < s.size()) {
+    if (pi < p.size()) {
+      char c = p[pi];
+      if (c == '*') {
+        star = pi++;
+        mark = si;
+        continue;
+      }
+      if (c == '?') {
+        ++pi, ++si;
+        continue;
+      }
+      if (c == '[') {
+        size_t i = pi;
+        int r = cls(i, s[si]);
+        if (r == 1) {
+          pi = i, ++si;
+          continue;
+        }
+        if (r == -1 && s[si] == '[') {
+          ++pi, ++si;
+          continue;
+        }
+      } else {
+        size_t w = 1;
+        if (c == '\\' && pi + 1 < p.size())
+          c = p[pi + 1], w = 2;
+        if (c == s[si]) {
+          pi += w, ++si;
+          continue;
+        }
+      }
+    }
+    if (star == std::string_view::npos)
+      return false;
+    pi = star + 1;
+    si = ++mark;
+  }
+  while (pi < p.size() && p[pi] == '*')
+    ++pi;
+  return pi == p.size();
+}
+
+bool has_magic(std::string_view s) { return s.find_first_of("*?[") != std::string_view::npos; }
+
+std::vector<std::string> list_dir(const std::string& dir) {
+  std::vector<std::string> names;
+  DIR* d = ::opendir(dir.empty() ? "." : dir.c_str());
+  if (!d)
+    return names;
+  while (dirent* e = ::readdir(d)) {
+    std::string_view n = e->d_name;
+    if (n != "." && n != "..")
+      names.emplace_back(n);
+  }
+  ::closedir(d);
+  std::sort(names.begin(), names.end());
+  return names;
+}
+
+bool path_is(const std::string& p, bool dir) {
+  struct stat st;
+  if (::stat(p.empty() ? "." : p.c_str(), &st) != 0)
+    return false;
+  return dir ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode);
+}
+
+std::string path_join(const std::string& base, const std::string& n) {
+  if (base.empty())
+    return n;
+  return base.back() == '/' ? base + n : base + "/" + n;
+}
+
+// Expands segs[i..] under directory `base`.
+void glob_from(const std::string& base, const std::vector<std::string>& segs, size_t i,
+               std::vector<std::string>& out) {
+  if (i == segs.size()) {
+    if (path_is(base, false))
+      out.push_back(base);
+    return;
+  }
+  const std::string& sg = segs[i];
+  const bool last = i + 1 == segs.size();
+  if (sg == "**") {
+    glob_from(base, segs, i + 1, out);
+    for (const auto& n : list_dir(base)) {
+      std::string p = path_join(base, n);
+      if (n[0] != '.' && path_is(p, true))
+        glob_from(p, segs, i, out);
+    }
+    return;
+  }
+  if (!has_magic(sg)) {
+    std::string p = path_join(base, sg);
+    if (path_is(p, !last))
+      glob_from(p, segs, i + 1, out);
+    return;
+  }
+  for (const auto& n : list_dir(base)) {
+    if ((n[0] == '.' && sg[0] != '.') || !seg_match(sg, n))
+      continue;
+    std::string p = path_join(base, n);
+    if (path_is(p, !last))
+      glob_from(p, segs, i + 1, out);
+  }
+}
+} // namespace
+
+namespace {
+// Whether `path` matches the glob `pattern` segment by segment (`**`: any
+// number of segments).
+bool path_match(const std::vector<std::string_view>& p, size_t i, const std::vector<std::string_view>& s, size_t j) {
+  if (i == p.size())
+    return j == s.size();
+  if (p[i] == "**") {
+    for (size_t k = j; k <= s.size(); ++k)
+      if (path_match(p, i + 1, s, k))
+        return true;
+    return false;
+  }
+  return j < s.size() && seg_match(p[i], s[j]) && path_match(p, i + 1, s, j + 1);
+}
+std::vector<std::string_view> split_path(std::string_view s) {
+  std::vector<std::string_view> out;
+  size_t i = 0;
+  for (;;) {
+    size_t j = s.find('/', i);
+    out.push_back(s.substr(i, j == std::string_view::npos ? std::string_view::npos : j - i));
+    if (j == std::string_view::npos)
+      return out;
+    i = j + 1;
+  }
+}
+
+// The objects of an s3:// glob, listed with ListObjectsV2 (as source.rs
+// remote_glob).
+std::vector<std::string> remote_glob(std::string_view pattern) {
+  std::string pat(pattern);
+  size_t sep = pat.find("://");
+  std::string scheme = pat.substr(0, sep), rest = pat.substr(sep + 3);
+  for (char& c : scheme)
+    c = char(std::tolower(uint8_t(c)));
+  if (scheme != "s3" && scheme != "s3a" && scheme != "s3n")
+    fail("glob patterns over remote files work for s3:// only: " + pat);
+  size_t slash = rest.find('/');
+  if (slash == std::string::npos)
+    fail(pat + ": expected s3://bucket/key");
+  std::string bucket = rest.substr(0, slash), key = rest.substr(slash + 1);
+  std::string prefix = key.substr(0, key.find_first_of("*?["));
+  auto [root, cfg] = remote_request(scheme + "://" + bucket + "/");
+  while (!root.empty() && root.back() == '/')
+    root.pop_back();
+  auto kp = split_path(key);
+  std::vector<std::string> out;
+  std::string token;
+  for (;;) {
+    std::string url = root + "?list-type=2&encoding-type=url&prefix=" + url_encode(prefix);
+    if (!token.empty())
+      url += "&continuation-token=" + url_encode(token);
+    std::string path = curl_fetch(pat, url, cfg);
+    std::string xml = read_all(path);
+    int fd = std::atoi(path.substr(path.rfind('/') + 1).c_str());
+    ::close(fd);
+    for (const std::string& k : xml_values(xml, "Key")) {
+      std::string name = url_decode(k);
+      if (path_match(kp, 0, split_path(name), 0))
+        out.push_back(scheme + "://" + bucket + "/" + name);
+    }
+    auto trunc = xml_values(xml, "IsTruncated");
+    auto next = xml_values(xml, "NextContinuationToken");
+    if (trunc.empty() || trunc[0] != "true" || next.empty())
+      break;
+    token = next[0];
+  }
+  std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
+  return out;
+}
+} // namespace
+
+std::vector<std::string> expand_glob(std::string_view pattern) {
+  if (is_url(pattern)) {
+    size_t sep = pattern.find("://");
+    if (sep != std::string_view::npos && has_magic(pattern.substr(sep + 3)))
+      return remote_glob(pattern);
+    return {std::string(pattern)};
+  }
+  if (!has_magic(pattern))
+    return {std::string(pattern)};
+  std::vector<std::string> segs;
+  for (size_t i = 0; i <= pattern.size();) {
+    size_t j = pattern.find('/', i);
+    if (j == std::string_view::npos)
+      j = pattern.size();
+    if (j > i)
+      segs.emplace_back(pattern.substr(i, j - i));
+    i = j + 1;
+  }
+  // The leading segments without wildcards are the base directory.
+  std::string base = pattern[0] == '/' ? "/" : "";
+  size_t k = 0;
+  for (; k + 1 < segs.size() && !has_magic(segs[k]); ++k)
+    base = path_join(base, segs[k]);
+  std::vector<std::string> out;
+  glob_from(base, segs, k, out);
+  std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
+  return out;
+}
+
+std::vector<std::string> source_files(std::initializer_list<const char*> patterns) {
+  std::vector<std::string> out;
+  for (const char* p : patterns) {
+    auto f = expand_glob(p);
+    if (f.empty())
+      fail(std::string("IO Error: No files found that match the pattern \"") + p + "\"");
+    out.insert(out.end(), f.begin(), f.end());
+  }
+  return out;
+}
+
+CsvReader::CsvReader(const char* path, CsvOpts opts) : path_(path), opts_(std::move(opts)) {
     int fd = ::open(path, O_RDONLY);
     if (fd < 0)
       fail(std::string("cannot open ") + path);
@@ -1511,14 +2264,33 @@ CsvReader::CsvReader(const char* path) : path_(path) {
       size_ = owned_.size();
     }
     ::close(fd);
-    if (!next())
-      fail(std::string(path) + ": missing header line");
-    header_ = fields_;
+    for (size_t i = 0; i < opts_.skip && pos_ < size_; ++i) {
+      if (opts_.comment && data_[pos_] == opts_.comment)
+        --i; // comment lines do not count
+      const void* nl = std::memchr(data_ + pos_, '\n', size_ - pos_);
+      pos_ = nl ? size_t(static_cast<const char*>(nl) - data_) + 1 : size_;
+      ++line_;
+    }
+    if (opts_.header) {
+      if (!next())
+        fail(std::string(path) + ": missing header line");
+      header_ = fields_;
+    }
     want_ = 0;
   }
 
+bool CsvReader::has_column(std::string_view name) const {
+  for (std::string_view h : header_) {
+    if (h.find(":<") != std::string_view::npos)
+      h = h.substr(0, h.find(':'));
+    if (iequals(h, name))
+      return true;
+  }
+  return false;
+}
+
 CsvReader::CsvReader(CsvReader& base, size_t part)
-    : path_(base.path_), base_(&base), part_(part), data_(base.data_), size_(base.size_),
+    : path_(base.path_), opts_(base.opts_), base_(&base), part_(part), data_(base.data_), size_(base.size_),
       want_(base.want_), header_(base.header_) {
   start_ = pos_ = base.starts_[part];
   end_ = part + 1 < base.starts_.size() ? base.starts_[part + 1] : size_;
@@ -1549,6 +2321,10 @@ size_t CsvReader::split(size_t n) {
   size_t first = pos_;
   size_t total = size_ > first ? size_ - first : 0;
   n = std::max<size_t>(1, std::min(n, total / min_part_bytes()));
+  // Escapes other than doubled quotes break the quote parity; comment lines
+  // may hold quotes.
+  if (opts_.escape != opts_.quote || opts_.comment)
+    n = 1;
   starts_.assign(1, first);
   ends_.assign(n, first);
   if (n == 1)
@@ -1559,7 +2335,8 @@ size_t CsvReader::split(size_t n) {
   for (size_t i = 0; i <= n; ++i)
     at[i] = first + total * i / n;
   std::vector<size_t> quotes(n);
-  parallel(n, [&](size_t t) { quotes[t] = size_t(std::count(d + at[t], d + at[t + 1], '"')); });
+  const char quote = opts_.quote;
+  parallel(n, [&](size_t t) { quotes[t] = size_t(std::count(d + at[t], d + at[t + 1], quote)); });
   size_t parity = 0;
   for (size_t t = 1; t < n; ++t) {
     parity += quotes[t - 1];
@@ -1573,7 +2350,7 @@ size_t CsvReader::split(size_t n) {
     size_t p = at[t];
     for (; p < size_; ++p) {
       char c = d[p];
-      if (c == '"') {
+      if (c == quote) {
         inq = !inq;
       } else if (!inq && (c == '\n' || c == '\r')) {
         ++p;
@@ -1618,26 +2395,26 @@ size_t CsvReader::column(std::string_view name) {
 namespace {
 #if defined(__AVX2__)
 constexpr size_t CSV_BLOCK = 32;
-// Bit i: byte i of the block is a comma, CR, LF or quote.
-inline uint32_t csv_specials(const char* p) {
+// Bit i: byte i of the block is a delimiter, CR, LF or quote.
+inline uint32_t csv_specials(const char* p, char delim, char quote) {
   __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
   __m256i m = _mm256_or_si256(
-      _mm256_or_si256(_mm256_cmpeq_epi8(v, _mm256_set1_epi8(',')), _mm256_cmpeq_epi8(v, _mm256_set1_epi8('\n'))),
-      _mm256_or_si256(_mm256_cmpeq_epi8(v, _mm256_set1_epi8('\r')), _mm256_cmpeq_epi8(v, _mm256_set1_epi8('"'))));
+      _mm256_or_si256(_mm256_cmpeq_epi8(v, _mm256_set1_epi8(delim)), _mm256_cmpeq_epi8(v, _mm256_set1_epi8('\n'))),
+      _mm256_or_si256(_mm256_cmpeq_epi8(v, _mm256_set1_epi8('\r')), _mm256_cmpeq_epi8(v, _mm256_set1_epi8(quote))));
   return uint32_t(_mm256_movemask_epi8(m));
 }
 #elif defined(__SSE2__)
 constexpr size_t CSV_BLOCK = 16;
-inline uint32_t csv_specials(const char* p) {
+inline uint32_t csv_specials(const char* p, char delim, char quote) {
   __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
   __m128i m = _mm_or_si128(
-      _mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8(',')), _mm_cmpeq_epi8(v, _mm_set1_epi8('\n'))),
-      _mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8('\r')), _mm_cmpeq_epi8(v, _mm_set1_epi8('"'))));
+      _mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8(delim)), _mm_cmpeq_epi8(v, _mm_set1_epi8('\n'))),
+      _mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8('\r')), _mm_cmpeq_epi8(v, _mm_set1_epi8(quote))));
   return uint32_t(_mm_movemask_epi8(m));
 }
 #else
 constexpr size_t CSV_BLOCK = 0;
-inline uint32_t csv_specials(const char*) { return 0; }
+inline uint32_t csv_specials(const char*, char, char) { return 0; }
 #endif
 } // namespace
 
@@ -1649,23 +2426,24 @@ bool CsvReader::next_fast() {
     return false;
   const char* d = data_;
   const size_t n = size_;
+  const char delim = opts_.delim, quote = opts_.quote;
   size_t start = pos_;
   for (size_t p = pos_;; p += CSV_BLOCK) {
     if (n - p < CSV_BLOCK) {
       fields_.clear();
       return false;
     }
-    for (uint32_t m = csv_specials(d + p); m; m &= m - 1) {
+    for (uint32_t m = csv_specials(d + p, delim, quote); m; m &= m - 1) {
       size_t q = p + size_t(__builtin_ctz(m));
       char c = d[q];
-      if (c == '"') {
+      if (c == quote) {
         fields_.clear();
         return false;
       }
       // Fields past the last one needed are scanned but not stored.
       if (fields_.size() < want_)
         fields_.emplace_back(d + start, q - start);
-      if (c == ',') {
+      if (c == delim) {
         start = q + 1;
         continue;
       }
@@ -1683,28 +2461,41 @@ bool CsvReader::next() {
     fields_.clear();
     char* d = data_;
     size_t n = size_;
-    // Skip blank lines (a lone empty field is written as "" instead).
-    while (pos_ < n && (d[pos_] == '\n' || d[pos_] == '\r')) {
-      if (d[pos_] == '\n')
-        ++line_;
-      ++pos_;
+    // Skip blank lines (a lone empty field is written as "" instead), and
+    // comment lines.
+    for (;;) {
+      while (pos_ < n && (d[pos_] == '\n' || d[pos_] == '\r')) {
+        if (d[pos_] == '\n')
+          ++line_;
+        ++pos_;
+      }
+      if (!opts_.comment || pos_ >= n || pos_ >= end_ || d[pos_] != opts_.comment)
+        break;
+      while (pos_ < n && d[pos_] != '\n')
+        ++pos_;
     }
     if (pos_ >= n || pos_ >= end_)
       return false;
     ++line_;
     if (next_fast())
       return true;
+    const char delim = opts_.delim, quote = opts_.quote, esc = opts_.escape;
     for (;;) {
       const bool keep = fields_.size() < want_;
       size_t start = pos_;
-      if (pos_ < n && d[pos_] == '"') {
+      if (pos_ < n && d[pos_] == quote) {
         size_t w = pos_, r = pos_ + 1;
         for (;;) {
           if (r >= n)
             fail(path_ + ":" + std::to_string(line()) + ": unterminated quote");
-          if (d[r] == '"') {
-            if (r + 1 < n && d[r + 1] == '"') {
-              d[w++] = '"';
+          if (d[r] == esc && esc != quote && r + 1 < n && (d[r + 1] == quote || d[r + 1] == esc)) {
+            d[w++] = d[r + 1];
+            r += 2;
+            continue;
+          }
+          if (d[r] == quote) {
+            if (esc == quote && r + 1 < n && d[r + 1] == quote) {
+              d[w++] = quote;
               r += 2;
               continue;
             }
@@ -1719,12 +2510,12 @@ bool CsvReader::next() {
           fields_.emplace_back(d + start, w - start);
         pos_ = r;
       } else {
-        while (pos_ < n && d[pos_] != ',' && d[pos_] != '\n' && d[pos_] != '\r')
+        while (pos_ < n && d[pos_] != delim && d[pos_] != '\n' && d[pos_] != '\r')
           ++pos_;
         if (keep)
           fields_.emplace_back(d + start, pos_ - start);
       }
-      if (pos_ < n && d[pos_] == ',') {
+      if (pos_ < n && d[pos_] == delim) {
         ++pos_;
         continue;
       }
@@ -3036,7 +3827,7 @@ int64_t levenshtein_f::operator()(std::string_view a, std::string_view b) const 
 }
 
 // Unrestricted Damerau-Levenshtein distance (transpositions of non-adjacent
-// edits allowed), as in DuckDB.
+// edits allowed).
 int64_t damerau_levenshtein_f::operator()(std::string_view a, std::string_view b) const {
   size_t n = a.size(), m = b.size();
   int64_t inf = int64_t(n + m);
@@ -3159,6 +3950,150 @@ static std::vector<uint8_t> md_pad(std::string_view s, bool big_endian) {
 
 static inline uint32_t rotl(uint32_t x, int c) { return (x << c) | (x >> (32 - c)); }
 static inline uint32_t rotr(uint32_t x, int c) { return (x >> c) | (x << (32 - c)); }
+
+std::string blob_text(std::string_view b) {
+  static const char* hex = "0123456789ABCDEF";
+  std::string out;
+  out.reserve(b.size());
+  for (unsigned char c : b) {
+    if (c >= 0x20 && c < 0x7F && c != '\'' && c != '"' && c != '\\') {
+      out += char(c);
+    } else {
+      out += "\\x";
+      out += hex[c >> 4];
+      out += hex[c & 15];
+    }
+  }
+  return out;
+}
+
+bool blob_parse(std::string_view s, std::string& out, std::string* err) {
+  out.clear();
+  auto nib = [](char h) {
+    return h >= '0' && h <= '9' ? h - '0' : (h | 32) >= 'a' && (h | 32) <= 'f' ? (h | 32) - 'a' + 10 : -1;
+  };
+  for (size_t i = 0; i < s.size(); ++i) {
+    unsigned char c = s[i];
+    if (c >= 0x80) {
+      if (err)
+        *err = "Conversion Error: Invalid byte encountered in STRING -> BLOB conversion of string \"" +
+               std::string(s) + "\". All non-ascii characters must be escaped with hex codes (e.g. \\xAA)";
+      return false;
+    }
+    if (c != '\\') {
+      out += char(c);
+      continue;
+    }
+    if (i + 3 >= s.size() || s[i + 1] != 'x' || nib(s[i + 2]) < 0 || nib(s[i + 3]) < 0) {
+      if (err)
+        *err = "Conversion Error: Invalid hex escape code encountered in string -> blob conversion of string \"" +
+               std::string(s) + "\"";
+      return false;
+    }
+    out += char(nib(s[i + 2]) * 16 + nib(s[i + 3]));
+    i += 3;
+  }
+  return true;
+}
+
+std::string blob_parse_f::operator()(std::string_view s) const {
+  std::string out, err;
+  if (!blob_parse(s, out, &err))
+    fail(err);
+  return out;
+}
+
+std::string blob_decode_f::operator()(std::string_view b) const {
+  if (!utf8_valid(b))
+    fail("Conversion Error: Failure in decode: could not convert blob to UTF8 string, the blob contained "
+         "invalid UTF8 characters");
+  return std::string(b);
+}
+
+std::string blob_hex_f::operator()(std::string_view b) const {
+  static const char* hex = "0123456789ABCDEF";
+  std::string out;
+  for (unsigned char c : b) {
+    out += hex[c >> 4];
+    out += hex[c & 15];
+  }
+  return out;
+}
+
+std::string unhex_f::operator()(std::string_view s) const {
+  auto nib = [](char h) {
+    return h >= '0' && h <= '9' ? h - '0' : (h | 32) >= 'a' && (h | 32) <= 'f' ? (h | 32) - 'a' + 10 : -1;
+  };
+  std::string out;
+  size_t i = 0;
+  if (s.size() % 2) {
+    if (nib(s[0]) < 0)
+      fail("Invalid Input Error: Invalid input for hex digit: " + std::string(1, s[0]));
+    out += char(nib(s[0]));
+    i = 1;
+  }
+  for (; i < s.size(); i += 2) {
+    int a = nib(s[i]), b = nib(s[i + 1]);
+    if (a < 0 || b < 0)
+      fail("Invalid Input Error: Invalid input for hex digit: " + std::string(1, a < 0 ? s[i] : s[i + 1]));
+    out += char(a * 16 + b);
+  }
+  return out;
+}
+
+std::string to_base64_f::operator()(std::string_view b) const {
+  static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  size_t i = 0;
+  for (; i + 2 < b.size(); i += 3) {
+    uint32_t v = uint32_t((unsigned char)b[i]) << 16 | uint32_t((unsigned char)b[i + 1]) << 8 | (unsigned char)b[i + 2];
+    out += t[v >> 18];
+    out += t[(v >> 12) & 63];
+    out += t[(v >> 6) & 63];
+    out += t[v & 63];
+  }
+  if (i < b.size()) {
+    uint32_t v = uint32_t((unsigned char)b[i]) << 16;
+    if (i + 1 < b.size())
+      v |= uint32_t((unsigned char)b[i + 1]) << 8;
+    out += t[v >> 18];
+    out += t[(v >> 12) & 63];
+    out += i + 1 < b.size() ? t[(v >> 6) & 63] : '=';
+    out += '=';
+  }
+  return out;
+}
+
+std::string from_base64_f::operator()(std::string_view s) const {
+  auto val = [](char c) {
+    return c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52
+           : c == '+' ? 62 : c == '/' ? 63 : -1;
+  };
+  if (s.size() % 4)
+    fail("Conversion Error: Could not decode string \"" + std::string(s) +
+         "\" as base64: length must be a multiple of 4");
+  std::string out;
+  for (size_t i = 0; i < s.size(); i += 4) {
+    int v[4];
+    int pad = 0;
+    for (int k = 0; k < 4; ++k) {
+      if (s[i + k] == '=' && i + 4 == s.size() && k >= 2) {
+        v[k] = 0;
+        ++pad;
+      } else if ((v[k] = val(s[i + k])) < 0 || pad) {
+        fail("Conversion Error: Could not decode string \"" + std::string(s) + "\" as base64: invalid byte value '" +
+             std::string(1, s[i + k]) + "' at position " + std::to_string(i + k));
+      }
+    }
+    uint32_t x = uint32_t(v[0]) << 18 | uint32_t(v[1]) << 12 | uint32_t(v[2]) << 6 | uint32_t(v[3]);
+    out += char(x >> 16);
+    if (pad < 2)
+      out += char((x >> 8) & 255);
+    if (pad < 1)
+      out += char(x & 255);
+  }
+  return out;
+}
 
 std::string md5_f::operator()(std::string_view s) const {
   static const uint32_t K[64] = {
@@ -4292,6 +5227,92 @@ std::string regex_extract(const void* re, std::string_view s, int64_t group) {
   if (m[2 * g] < 0)
     return std::string();
   return std::string(s.substr(size_t(m[2 * g]), size_t(m[2 * g + 1] - m[2 * g])));
+}
+
+List<std::optional<std::string>> regex_split(const void* re, std::string_view s) {
+  Vm vm{*static_cast<const Prog*>(re), s};
+  List<std::optional<std::string>> out;
+  std::vector<int> m;
+  size_t p = 0, piece = 0;
+  while (p <= s.size()) {
+    if (!vm.run(p, false, false, m))
+      break;
+    size_t b = size_t(m[0]), e = size_t(m[1]);
+    if (b == e) {
+      // An empty match splits nothing: move on one character.
+      if (b >= s.size())
+        break;
+      size_t k = b;
+      utf8_next(s, k);
+      p = k;
+      continue;
+    }
+    out.v.emplace_back(std::string(s.substr(piece, b - piece)));
+    piece = p = e;
+  }
+  out.v.emplace_back(std::string(s.substr(piece)));
+  return out;
+}
+
+List<std::optional<std::string>> string_split_f::operator()(std::string_view s, std::string_view sep) const {
+  List<std::optional<std::string>> out;
+  if (sep.empty()) {
+    // Each character (UTF-8 code point) on its own.
+    for (size_t i = 0; i < s.size();) {
+      size_t k = i;
+      utf8_next(s, k);
+      out.v.emplace_back(std::string(s.substr(i, k - i)));
+      i = k;
+    }
+    if (s.empty())
+      out.v.emplace_back(std::string());
+    return out;
+  }
+  size_t p = 0;
+  for (;;) {
+    size_t q = s.find(sep, p);
+    if (q == std::string_view::npos) {
+      out.v.emplace_back(std::string(s.substr(p)));
+      return out;
+    }
+    out.v.emplace_back(std::string(s.substr(p, q - p)));
+    p = q + sep.size();
+  }
+}
+
+std::optional<std::string> list_extract_f::operator()(std::string_view s, int64_t i) const {
+  // A string's i-th character (code point), '' outside.
+  std::vector<size_t> at;
+  for (size_t k = 0; k < s.size();) {
+    at.push_back(k);
+    utf8_next(s, k);
+  }
+  int64_t n = int64_t(at.size());
+  if (i < 0)
+    i += n + 1;
+  if (i < 1 || i > n)
+    return std::string();
+  size_t b = at[size_t(i - 1)], e = size_t(i) < at.size() ? at[size_t(i)] : s.size();
+  return std::string(s.substr(b, e - b));
+}
+
+std::string list_slice_f::operator()(std::string_view s, int64_t b, int64_t e) const {
+  std::vector<size_t> at;
+  for (size_t k = 0; k < s.size();) {
+    at.push_back(k);
+    utf8_next(s, k);
+  }
+  int64_t n = int64_t(at.size());
+  if (b < 0)
+    b += n + 1;
+  if (e < 0)
+    e += n + 1;
+  b = std::max<int64_t>(b, 1);
+  e = std::min(e, n);
+  if (b > e)
+    return std::string();
+  size_t from = at[size_t(b - 1)], to = size_t(e) < at.size() ? at[size_t(e)] : s.size();
+  return std::string(s.substr(from, to - from));
 }
 
 // ----------------------------------------------------------- format / printf

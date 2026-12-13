@@ -1,56 +1,65 @@
-# sqlc - Compile SQL to Native Binaries
+# sqlc
 
-`sqlc` compiles analytical SQL queries (DuckDB dialect) over CSV and Parquet
-files into small, standalone native executables. Each query becomes a
-statically typed C++ program that reads its inputs, runs that one query on all
-cores and writes the result. No database engine is involved at runtime. Like
-dbt without a warehouse, a project is a folder of queries that can read each
-other's results; `sqlc` builds the dependency graph and only recompiles what
-changed. The compiler checks types before anything runs, so a type error is
-caught at compile time. `sqlc emit <query>` shows the generated source.
+`sqlc` compiles SQL queries into small native programs. Each query becomes
+a C++ program that reads its inputs (CSV, Parquet, JSON, Excel, SQLite,
+PostgreSQL, MySQL, …), runs the query on all cores and writes the result.
+A project is a folder of queries that can read each other's results: `sqlc`
+runs them in dependency order and recompiles only what changed. Types are
+checked when a query compiles, before anything runs.
 
-Results match DuckDB: 607 of the 608 queries in the conformance suite give
-the same results as DuckDB itself, and the remaining one is unsupported.
+The SQL dialect is [DuckDB's](https://duckdb.org/docs/stable/sql/introduction),
+and the conformance tests compare every result with DuckDB's (1096 of 1097
+tests agree).
 
-## Benchmark
-![Query runtime of sqlc vs DuckDB](docs/benchmark.svg)
-
-Both systems read the same 10M-row CSV (420 MB, 6 columns) and write their
-results as CSV. sqlc times are for the whole process and exclude compilation
-(0.2–1 s per query, once). DuckDB times are for `COPY (query) TO 'out.csv'`
-in the Python client. `sqlc` is faster on every query: 2.4–4.2× on scans,
-filters, aggregations with few groups, joins (also with a 2.5M-row build
-side), top-k, sorting and windows over one partition; 1.3–1.7× on `GROUP BY`
-with 1M groups, `SELECT DISTINCT` and a window with 1K partitions.
-
-## Installation and usage
+## Usage
 ```sh
-git clone https://github.com/mo42/sqlc.git && cd sqlc
-cargo build --release          # needs a C++20 compiler (GCC or Clang) at build time
+cargo build --release      # needs a C++20 compiler (GCC or Clang)
 
-sqlc run -p examples/shop      # compile what changed, run every query
-sqlc emit -p examples/shop order_lines   # show the generated C++
+sqlc run -p examples/shop                 # compile what changed, run every query
+sqlc emit -p examples/shop order_lines    # show the generated C++
 ```
-A project holds `seeds/*.csv|parquet` (inputs) and `models/*.sql` (one
-`SELECT` per file, named by its file name). Queries reference seeds, other
-queries or file paths (`FROM 'data/events.parquet'`). Results go to
-`target/out/`, and every binary in `target/bin/` also runs on its own. See
-[docs/reference.md](docs/reference.md) for the project layout, types, the
-full list of supported SQL, the architecture and testing.
+A project holds input files in `seeds/` and queries in `queries/*.sql`, one
+per file, named by the file. A query reads seeds and other queries by name
+(`FROM orders`), or files by path (`FROM 'data/events.parquet'`):
+```sql
+-- queries/revenue.sql
+SELECT c.country, sum(o.amount) AS revenue
+FROM orders o JOIN customers c ON c.id = o.customer_id
+GROUP BY ALL
+```
+Results go to `target/out/`, and the programs in `target/bin/` also run on
+their own. A query file may also write tables with `CREATE TABLE`, `INSERT`,
+`UPDATE` and `DELETE`; a table is a file. See the
+[reference](docs/reference.md) for details.
 
-## Missing compared to DuckDB
-`sqlc` is an analytical engine: DDL and DML (`CREATE`, `INSERT`, `UPDATE`, …)
-are out of scope. Not supported yet:
+## Performance
+Seconds per query over a 10M-row CSV file (420 MB), best of three runs, on
+an 8-thread laptop (i5-1135G7), against DuckDB 2.0.1 running
+`COPY (query) TO 'out.csv'` from Python. The comparison favors `sqlc`:
+compiling a query (0.2–1 s) is not counted, and its programs know the
+file's schema in advance, while DuckDB detects it on every run. One machine
+and one data set, so take the numbers as a rough indication.
 
-- Lists, structs and maps: `list()`, `array_agg`, `UNNEST`, `[1, 2]`
-  literals, nested Parquet columns
-- `TIME WITH TIME ZONE` (`current_time`), and `time_bucket` with a time
-  zone argument
-- Remote sources (`https://…`, `s3://…`), glob patterns
-  (`'data/*.parquet'`), options of `read_csv` / `read_parquet`, and other
-  formats (JSON, Excel, databases)
-- ICU collations (`COLLATE en_us`); `NOCASE`, `NOACCENT` and `C` work
-- Subqueries in a `FULL JOIN` condition, and in an outer join condition that
-  read both sides
-- Larger-than-memory data: there is no spilling to disk
-- Interactive use: every query is compiled before it runs
+| Query | sqlc, 1 thread | sqlc, 8 threads | DuckDB, 1 thread | DuckDB, 8 threads |
+|---|--:|--:|--:|--:|
+| `count(*)` | 0.16 | 0.08 | 1.09 | 0.30 |
+| filter, sum | 0.29 | 0.11 | 1.25 | 0.42 |
+| filter, write 1M rows | 0.32 | 0.12 | 1.60 | 0.49 |
+| `GROUP BY`, 1K groups | 0.58 | 0.18 | 1.49 | 0.51 |
+| `GROUP BY` text, `count(DISTINCT)` | 0.59 | 0.18 | 1.53 | 0.46 |
+| `count(DISTINCT)` per group | 0.47 | 0.14 | 1.12 | 0.36 |
+| `GROUP BY`, 1M groups | 0.93 | 0.36 | 1.63 | 0.59 |
+| `SELECT DISTINCT`, 2M rows | 0.94 | 0.35 | 1.36 | 0.48 |
+| join, `GROUP BY` | 0.40 | 0.13 | 1.09 | 0.36 |
+| join, 2.5M-row build side | 0.86 | 0.33 | 2.51 | 0.79 |
+| `ORDER BY … LIMIT 10` | 0.35 | 0.11 | 1.12 | 0.37 |
+| `ORDER BY`, write 10M rows | 1.25 | 0.50 | 4.05 | 1.26 |
+| window, 1K partitions | 0.81 | 0.33 | 1.14 | 0.39 |
+| window, 1 partition | 0.90 | 0.38 | 2.32 | 0.98 |
+
+## Limitations
+- No database: tables are files, and there are no views, indexes or
+  transactions
+- No spilling to disk: data must fit in memory
+- Every query is compiled before it runs, so `sqlc` is not for interactive
+  use
