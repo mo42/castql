@@ -34,6 +34,8 @@ SELECT c.country, sum(o.amount) AS revenue
 FROM orders o JOIN customers c ON c.id = o.customer_id
 GROUP BY ALL
 ```
+Query files are Jinja templates, as in dbt: `{{ ref('orders') }}`, macros,
+`var()`, `config()`.
 Results go to `target/out/`, and the programs in `target/bin/` also run on
 their own. A query file may also write tables with `CREATE TABLE`, `INSERT`,
 `UPDATE` and `DELETE`; a table is a file. See the

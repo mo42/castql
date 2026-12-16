@@ -19,7 +19,7 @@ COMMANDS:
 
     Before running, castql compiles what changed with castqlc (found next
     to castql, else on PATH), unless --no-compile is given. The commands
-    compile, graph, explain, emit and clean are passed on to castqlc.
+    compile, graph, render, explain, emit and clean are passed on to castqlc.
 
 SELECTORS (as in dbt; without any, every query is selected):
     name         the query (or the path of its .sql file)
@@ -35,12 +35,12 @@ OPTIONS:
         --exclude <SEL>     Leave queries out (repeatable)
     -j, --jobs <N>          Parallel jobs (default: CPU count)
         --no-compile        Run target/manifest.json as it is
-        --cxx <PATH>, --portable, --dynamic
+        --vars <JSON>, --cxx <PATH>, --portable, --dynamic
                             Passed on to castqlc
     -h, --help              Show this help
 ";
 
-const COMPILER_COMMANDS: [&str; 5] = ["compile", "graph", "explain", "emit", "clean"];
+const COMPILER_COMMANDS: [&str; 6] = ["compile", "graph", "render", "explain", "emit", "clean"];
 
 struct Cli {
     command: String,
@@ -80,7 +80,7 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                 cli.compiler_args.extend([a, v]);
             }
             "--no-compile" => cli.compile = false,
-            "--cxx" => {
+            "--cxx" | "--vars" => {
                 let v = value(&a)?;
                 cli.compiler_args.extend([a, v]);
             }

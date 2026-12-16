@@ -35,6 +35,7 @@ castqlc compile -p examples/shop                  # compile only
 castqlc graph -p examples/shop                    # order, dependencies, schemas
 castqlc emit  -p examples/shop order_lines        # the generated C++
 castqlc explain -p examples/shop order_lines      # the optimized plan
+castqlc render -p examples/shop order_lines       # the SQL, its Jinja rendered
 castqlc clean -p examples/shop
 ```
 `castqlc` compiles the whole project and writes `target/manifest.json`: each
@@ -73,6 +74,45 @@ and Clang both work; Clang compiles faster, and GCC's programs ran up to
 (`--portable` turns that off) and linked statically when the static C and
 C++ libraries are installed (`glibc-static`, `libstdc++-static`), which
 saves about 1 ms per start; `--dynamic` turns that off.
+
+## Jinja
+Query files are Jinja templates, as in dbt. Macros are the
+`{% macro %}` blocks in `macros/**/*.sql`, and they can be called from any
+query and from each other:
+```sql
+-- macros/money.sql
+{% macro money(col) %}round({{ col }}, 2){% endmacro %}
+
+-- queries/report.sql
+{{ config(materialized='table') }}
+SELECT id, {{ money('amount') }} AS amount
+FROM {{ ref('orders') }}
+WHERE day >= '{{ var("start", "2024-01-01") }}'
+```
+- `ref('x')` names a query or seed and makes it a dependency. A bare
+  table name (`FROM orders`) also still works.
+- `var('x', default)` takes its values from `--vars '{"x": …}'` (JSON).
+- `config(...)` values are recorded in the manifest.
+- These work as in dbt: `env_var`, `this`, `target`, `execute`, `log`,
+  `exceptions.raise_compiler_error`, `return()` in macros, `{% test %}`
+  blocks (as `test_<name>` macros), `tojson`, `fromjson`, `zip`, `set`,
+  and the Python string and dict methods.
+- `adapter.get_columns_in_relation(ref('x'))` returns the columns of
+  query `x`.
+- `run_query` and `statement` are not supported, because templates are
+  rendered when castql compiles. `source()` is not supported yet.
+
+A template is rendered twice, as in dbt. When the project loads, it is
+rendered with `execute` false to find its `ref()`s and `config()`. If the
+result is not valid SQL (for example, because column lists are still
+empty), its `ref()`s alone are its dependencies. When it compiles, it is
+rendered again with `execute` true, in dependency order and with the
+schemas of the queries it reads. That result is the SQL that gets
+compiled. It is written to `target/compiled/`, and `castqlc render
+QUERY` prints it. A `ref()` reached only during that second rendering
+must also appear where parsing sees it, for example as
+`-- depends_on: {{ ref('x') }}`. SQL that only looks like Jinja (such as
+`format('{{}}')`) goes in a `{% raw %}` block.
 
 ## Scripts: tables as files
 A query file may also write tables, with
@@ -216,7 +256,8 @@ Compilation runs in stages, each in its own module:
    al., SIGMOD 2014, with a fixed split instead of morsels, to keep results
    deterministic).
 
-`src/dml.rs` compiles scripts: each statement becomes a query that gives the
+`src/jinja.rs` renders templates (with
+[minijinja](https://github.com/mitsuhiko/minijinja)). `src/dml.rs` compiles scripts: each statement becomes a query that gives the
 table's new contents. `src/source.rs` resolves inputs (the place to add a
 new kind); `src/types.rs`, `src/parquet.rs`, `src/json.rs`, `src/xlsx.rs` and
 the database modules work out schemas; `src/driver.rs` compiles and writes

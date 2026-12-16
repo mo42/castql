@@ -16,6 +16,7 @@ pub mod exec;
 mod functions;
 pub mod graph;
 mod ir;
+mod jinja;
 mod json;
 pub mod manifest;
 mod minire;

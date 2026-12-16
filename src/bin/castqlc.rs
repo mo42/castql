@@ -18,11 +18,12 @@ COMMANDS:
              which `castql run` executes
     graph    Show the dependency graph, execution order and output schemas
     explain  Print the optimized logical plan of one query
+    render   Print the SQL of one query, its Jinja rendered
     emit     Print the generated C++ program of one query
     clean    Remove the target directory
 
     QUERY selects queries by name (or path to the .sql file) for graph,
-    explain and emit; their upstream dependencies are included.
+    render, explain and emit; their upstream dependencies are included.
 
 OPTIONS:
     -p, --project <DIR>   Project root (default: current directory)
@@ -31,6 +32,7 @@ OPTIONS:
         --portable        Do not optimize for the local CPU (-march=native)
         --dynamic         Link binaries dynamically (default: statically, when
                           the static C and C++ libraries are installed)
+        --vars <JSON>     Values for var(), as a JSON object
     -q, --quiet           compile: print nothing but errors that stop it
     -h, --help            Show this help
 
@@ -50,6 +52,7 @@ struct Cli {
     models: Vec<String>,
     opts: Options,
     quiet: bool,
+    vars: serde_json::Map<String, serde_json::Value>,
 }
 
 fn parse_args() -> Result<Cli, String> {
@@ -58,6 +61,7 @@ fn parse_args() -> Result<Cli, String> {
     let mut project = PathBuf::from(".");
     let mut models = vec![];
     let mut quiet = false;
+    let mut vars = serde_json::Map::new();
     let mut opts = Options {
         cxx: std::env::var("CXX").unwrap_or_else(|_| "c++".into()),
         native: true,
@@ -77,6 +81,14 @@ fn parse_args() -> Result<Cli, String> {
             }
             "--cxx" => opts.cxx = value(&a)?,
             "-q" | "--quiet" => quiet = true,
+            "--vars" => match serde_json::from_str(&value(&a)?) {
+                Ok(serde_json::Value::Object(m)) => vars = m,
+                _ => {
+                    return Err(
+                        "--vars needs a JSON object, such as '{\"day\": \"2024-01-01\"}'".into(),
+                    )
+                }
+            },
             "--portable" => opts.native = false,
             "--static" => opts.static_link = true,
             "--dynamic" => opts.static_link = false,
@@ -105,6 +117,7 @@ fn parse_args() -> Result<Cli, String> {
         models,
         opts,
         quiet,
+        vars,
     })
 }
 
@@ -143,7 +156,12 @@ fn run(cli: &Cli) -> Result<i32, String> {
         }
         return Ok(0);
     }
-    let project = Project::load(&cli.project)?;
+    let project = Project::load_with(
+        &cli.project,
+        project::LoadOptions {
+            vars: cli.vars.clone(),
+        },
+    )?;
     if project.models.is_empty() {
         return Err(format!(
             "no queries found in {} (expected queries/*.sql or *.sql)",
@@ -218,7 +236,7 @@ fn run(cli: &Cli) -> Result<i32, String> {
                 EXIT_FAILURES
             })
         }
-        "emit" | "explain" => {
+        "emit" | "explain" | "render" => {
             if cli.models.len() != 1 {
                 return Err(format!("{} needs exactly one query", cli.command));
             }
@@ -231,10 +249,10 @@ fn run(cli: &Cli) -> Result<i32, String> {
             };
             print!(
                 "{}",
-                if cli.command == "emit" {
-                    &g.cpp
-                } else {
-                    &g.plan
+                match cli.command.as_str() {
+                    "emit" => &g.cpp,
+                    "render" => &g.sql,
+                    _ => &g.plan,
                 }
             );
             Ok(0)

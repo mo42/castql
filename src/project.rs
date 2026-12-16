@@ -38,6 +38,25 @@ pub struct Model {
     pub attach: Vec<crate::source::Attach>,
     /// Names of the queries this query reads from.
     pub deps: BTreeSet<String>,
+    /// The file as written, if it is a Jinja template (then `query`,
+    /// `script` and `attach` come from its parse-mode rendering, and it is
+    /// rendered again when compiled; see jinja.rs).
+    pub template: Option<String>,
+    /// The SQL the model was parsed from (rendered, for a template).
+    pub sql: String,
+    /// The values given to `config()`.
+    pub config: serde_json::Map<String, serde_json::Value>,
+    /// A template whose parse-mode rendering is not valid SQL (it may need
+    /// the schemas of other queries): its dependencies are its `ref()`s,
+    /// and it is parsed when compiled.
+    pub parse_error: Option<String>,
+}
+
+/// Settings for loading a project.
+#[derive(Default)]
+pub struct LoadOptions {
+    /// Values for `var()`.
+    pub vars: serde_json::Map<String, serde_json::Value>,
 }
 
 pub struct Project {
@@ -47,6 +66,8 @@ pub struct Project {
     pub seeds: BTreeMap<String, PathBuf>,
     /// The tables scripts write, by key (`name_key` / `path_key`).
     pub tables: BTreeMap<String, Table>,
+    /// Renders templates (see jinja.rs).
+    pub renderer: crate::jinja::Renderer,
 }
 
 /// A table a script writes.
@@ -225,6 +246,10 @@ fn list_files(
 
 impl Project {
     pub fn load(root: &Path) -> Result<Project, String> {
+        Project::load_with(root, LoadOptions::default())
+    }
+
+    pub fn load_with(root: &Path, opts: LoadOptions) -> Result<Project, String> {
         let root = root
             .canonicalize()
             .map_err(|e| format!("{}: {}", root.display(), e))?;
@@ -265,8 +290,21 @@ impl Project {
             }
         }
 
+        let macros = crate::jinja::Macros::load(&root, &[PathBuf::from("macros")])?;
+        let renderer = crate::jinja::Renderer::new(macros, opts.vars);
         let mut models = BTreeMap::new();
         let mut parsed: Vec<(String, PathBuf, Parsed)> = vec![];
+        // Per query: its SQL, its template, what rendering found.
+        #[allow(clippy::type_complexity)]
+        let mut rendered: BTreeMap<
+            String,
+            (
+                String,
+                Option<String>,
+                crate::jinja::Capture,
+                Option<String>,
+            ),
+        > = BTreeMap::new();
         for path in sql_files {
             let name = path.file_stem().unwrap().to_string_lossy().to_string();
             let rel = path.strip_prefix(&root).unwrap_or(&path).to_path_buf();
@@ -281,9 +319,35 @@ impl Project {
                     rel.display()
                 ));
             }
-            let sql =
+            let src =
                 std::fs::read_to_string(&path).map_err(|e| format!("{}: {}", rel.display(), e))?;
-            let m = parse_model_attach(&sql).map_err(|e| format!("{}: {}", rel.display(), e))?;
+            let (sql, template, capture) = if crate::jinja::is_template(&src) {
+                let r = renderer
+                    .render(
+                        &rel.to_string_lossy(),
+                        &src,
+                        &name,
+                        crate::jinja::Mode::Parse,
+                        BTreeMap::new(),
+                    )
+                    .map_err(|e| format!("{}: {e}", rel.display()))?;
+                (r.sql, Some(src), r.capture)
+            } else {
+                (src, None, Default::default())
+            };
+            let (m, parse_error) = match parse_model_attach(&sql) {
+                Ok(m) => (m, None),
+                Err(e) if template.is_some() => (
+                    Parsed {
+                        query: None,
+                        script: vec![],
+                        attach: vec![],
+                    },
+                    Some(e),
+                ),
+                Err(e) => return Err(format!("{}: {}", rel.display(), e)),
+            };
+            rendered.insert(name.clone(), (sql, template, capture, parse_error));
             parsed.push((name, rel, m));
         }
         let names: BTreeMap<String, ()> = parsed.iter().map(|(n, _, _)| (n.clone(), ())).collect();
@@ -357,7 +421,20 @@ impl Project {
             for s in &m.script {
                 collect_stmt(s, &mut refs);
             }
+            let (sql, template, capture, parse_error) = rendered.remove(&name).unwrap();
             let mut deps = BTreeSet::new();
+            // ref() names a query or a seed (as in dbt, also in a comment:
+            // `-- depends_on: {{ ref('x') }}`).
+            for r in &capture.refs {
+                if let Some((k, _)) = lookup(&names, r) {
+                    deps.insert(k.clone());
+                } else if lookup(&seeds, r).is_none() {
+                    return Err(format!(
+                        "{}: ref('{r}'): no query or seed is named `{r}`",
+                        path.display()
+                    ));
+                }
+            }
             for r in &refs {
                 if let Some((k, _)) = lookup(&names, r) {
                     deps.insert(k.clone());
@@ -381,6 +458,10 @@ impl Project {
                     script: m.script,
                     attach: m.attach,
                     deps,
+                    template,
+                    sql,
+                    config: capture.config,
+                    parse_error,
                 },
             );
         }
@@ -389,6 +470,7 @@ impl Project {
             models,
             seeds,
             tables,
+            renderer,
         })
     }
 

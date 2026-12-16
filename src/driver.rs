@@ -12,7 +12,7 @@
 
 use crate::compiler::{compile, Catalog};
 use crate::manifest::{Column, Manifest, Node, NodeKind};
-use crate::project::Project;
+use crate::project::{Model, Project};
 use crate::types::Schema;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -291,6 +291,10 @@ fn link_mode(dir: &Path, opts: &Options, flags: &[String]) -> Result<Vec<String>
 
 pub struct Generated {
     pub name: String,
+    /// The SQL compiled (rendered, for a template).
+    pub sql: String,
+    /// Whether it has a result (a script need not).
+    pub has_query: bool,
     pub cpp: String,
     pub schema: Schema,
     pub plan: String,
@@ -323,6 +327,17 @@ pub fn generate(project: &Project, order: &[String]) -> Result<(Vec<Generated>, 
             failures.insert(name.clone(), Failure::Skipped(d.clone()));
             continue;
         }
+        let rerendered = match render(project, name, model, &schemas) {
+            Ok(m) => m,
+            Err(e) => {
+                failures.insert(
+                    name.clone(),
+                    Failure::Error(format!("{}: {e}", model.path.display())),
+                );
+                continue;
+            }
+        };
+        let model = rerendered.as_ref().unwrap_or(model);
         let cat = Catalog {
             root: &project.root,
             models: &schemas,
@@ -340,6 +355,8 @@ pub fn generate(project: &Project, order: &[String]) -> Result<(Vec<Generated>, 
                 if order.contains(name) {
                     out.push(Generated {
                         name: name.clone(),
+                        sql: model.sql.clone(),
+                        has_query: model.query.is_some(),
                         cpp: compiled.cpp,
                         schema: compiled.schema,
                         plan: compiled.plan,
@@ -355,6 +372,66 @@ pub fn generate(project: &Project, order: &[String]) -> Result<(Vec<Generated>, 
         }
     }
     Ok((out, failures))
+}
+
+/// Renders a template query in compile mode, with the schemas of the
+/// queries it reads. Returns the query parsed again, unless its SQL is the
+/// same as when the project loaded.
+fn render(
+    project: &Project,
+    name: &str,
+    model: &Model,
+    schemas: &BTreeMap<String, Schema>,
+) -> Result<Option<Model>, String> {
+    let Some(template) = &model.template else {
+        return Ok(None);
+    };
+    let columns = model
+        .deps
+        .iter()
+        .filter_map(|d| {
+            let s = schemas.get(d)?;
+            let cols = s
+                .cols
+                .iter()
+                .map(|c| (c.name.clone(), c.ty.sql_name()))
+                .collect();
+            Some((d.clone(), cols))
+        })
+        .collect();
+    let r = project.renderer.render(
+        &model.path.to_string_lossy(),
+        template,
+        name,
+        crate::jinja::Mode::Compile,
+        columns,
+    )?;
+    // As in dbt, dependencies are what parsing found.
+    for x in &r.capture.refs {
+        if let Some((k, _)) = crate::project::lookup(&project.models, x) {
+            if !model.deps.contains(k) {
+                return Err(format!(
+                    "ref('{x}') is only reached when executing: declare it with \
+                     `-- depends_on: {{{{ ref('{x}') }}}}`"
+                ));
+            }
+        }
+    }
+    if r.sql == model.sql && model.parse_error.is_none() {
+        return Ok(None);
+    }
+    let p = crate::project::parse_model_attach(&r.sql)?;
+    Ok(Some(Model {
+        path: model.path.clone(),
+        query: p.query,
+        script: p.script,
+        attach: p.attach,
+        deps: model.deps.clone(),
+        template: model.template.clone(),
+        sql: r.sql,
+        config: r.capture.config,
+        parse_error: None,
+    }))
 }
 
 pub fn target_dir(project: &Project, sub: &str) -> PathBuf {
@@ -378,16 +455,31 @@ pub fn build(
     build_with_schemas(project, order, opts).map(|(b, f, _)| (b, f))
 }
 
-/// `build`, also returning the result schemas of the queries generated.
+/// What `build_with_schemas` tells about a generated query.
+pub struct GenInfo {
+    pub schema: Schema,
+    pub sql: String,
+    pub has_query: bool,
+}
+
+/// `build`, also returning the result schema and the SQL of the queries
+/// generated.
 pub fn build_with_schemas(
     project: &Project,
     order: &[String],
     opts: &Options,
-) -> Result<(Vec<Built>, Failures, BTreeMap<String, Schema>), String> {
+) -> Result<(Vec<Built>, Failures, BTreeMap<String, GenInfo>), String> {
     let (gens, mut failures) = generate(project, order)?;
-    let schemas: BTreeMap<String, Schema> = gens
+    let schemas: BTreeMap<String, GenInfo> = gens
         .iter()
-        .map(|g| (g.name.clone(), g.schema.clone()))
+        .map(|g| {
+            let info = GenInfo {
+                schema: g.schema.clone(),
+                sql: g.sql.clone(),
+                has_query: g.has_query,
+            };
+            (g.name.clone(), info)
+        })
         .collect();
     let build_dir = target_dir(project, "build");
     let bin_dir = target_dir(project, "bin");
@@ -536,10 +628,11 @@ pub fn compile_project(
     let mut manifest = Manifest::new();
     for name in &order {
         let model = &project.models[name];
-        let output = model
-            .query
-            .is_some()
-            .then(|| format!("{OUT_DIR}/{}", project.output_file(name)));
+        let info = schemas.get(name);
+        // A template parsed only when compiled: whether it has a result is
+        // known from its compilation (if it compiled).
+        let has_query = info.map_or(model.query.is_some(), |i| i.has_query);
+        let output = has_query.then(|| format!("{OUT_DIR}/{}", project.output_file(name)));
         // The output in the other format, from before the query gained or
         // lost its readers, is stale.
         if let Some(out) = &output {
@@ -551,10 +644,18 @@ pub fn compile_project(
                 }
             }
         }
-        let columns = schemas
-            .get(name)
-            .filter(|_| model.query.is_some())
-            .map(|s| {
+        // The SQL compiled, as dbt writes it to target/compiled/.
+        if let Some(GenInfo { sql, .. }) = info {
+            let path = target_dir(project, "compiled").join(&model.path);
+            let written = path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|_| std::fs::write(&path, sql));
+            written.map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        let columns = info
+            .filter(|i| i.has_query)
+            .map(|GenInfo { schema: s, .. }| {
                 s.cols
                     .iter()
                     .map(|c| Column {
@@ -584,6 +685,7 @@ pub fn compile_project(
                     .map(|t| t.path.clone())
                     .collect(),
                 columns,
+                config: model.config.clone(),
                 error,
                 skipped,
             },

@@ -80,9 +80,13 @@ table names (`FROM orders`) keep working next to `ref()`.
   warn when they changed.
 
 ## Phases
-1. Split into `castqlc` and `castql`, add the manifest, and switch
+1. Done: split into `castqlc` and `castql`, add the manifest, and switch
    selection to dbt's semantics.
-2. Jinja: two-pass rendering, macros, `target/compiled/`.
+2. Done: Jinja with two-pass rendering, macros, `target/compiled/`.
+   Still open: `source()` (needs the YAML from phase 3), the columns of
+   seeds in `adapter.get_columns_in_relation`, `adapter.dispatch`,
+   `list.append` (minijinja values cannot be changed), and a
+   `run_started_at` that is a datetime object rather than a string.
 3. Loading dbt projects:
    - `dbt_project.yml`, the YAML files, the config hierarchy, profiles and
      targets

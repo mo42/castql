@@ -300,3 +300,74 @@ fn presorted_inputs_skip_sorts() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("not in the order"));
 }
+
+#[test]
+fn jinja_templates() {
+    let dir = std::env::temp_dir().join(format!("castql-jinja-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("queries")).unwrap();
+    std::fs::create_dir_all(dir.join("macros")).unwrap();
+    std::fs::write(
+        dir.join("macros/util.sql"),
+        "{% macro money(col) %}round({{ col }}, 2){% endmacro %}\n\
+         {% macro star_except(rel, skip) -%}\n\
+         {%- set cols = [] -%}\n\
+         {%- for c in adapter.get_columns_in_relation(rel) if c.name not in skip -%}\n\
+         {{ c.quoted }}{{ ', ' if not loop.last }}\n\
+         {%- endfor -%}\n\
+         {%- endmacro %}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("queries/base.sql"),
+        "SELECT * FROM (VALUES (1, 2.345, 'x'), (2, 1.5, 'y')) t(id, amount, note)",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("queries/report.sql"),
+        "{{ config(materialized='table') }}\n\
+         SELECT {{ star_except(ref('base'), ['note']) }}, {{ money('amount') }} AS m\n\
+         FROM {{ ref('base') }}\n\
+         WHERE id >= {{ var('min_id', 0) }}\n\
+         ORDER BY id\n",
+    )
+    .unwrap();
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_castql"))
+            .args(["run", "--portable", "-p"])
+            .arg(&dir)
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["--vars", r#"{"min_id": 2}"#]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let csv = std::fs::read_to_string(dir.join("target/out/report.csv")).unwrap();
+    assert_eq!(csv, "id,amount,m\n2,1.500,1.50\n");
+    let compiled = std::fs::read_to_string(dir.join("target/compiled/queries/report.sql")).unwrap();
+    assert_eq!(
+        compiled,
+        "\nSELECT \"id\", \"amount\", round(amount, 2) AS m\n\
+         FROM \"base\"\n\
+         WHERE id >= 2\n\
+         ORDER BY id\n"
+    );
+    // An unknown ref stops the project from loading.
+    std::fs::write(
+        dir.join("queries/bad.sql"),
+        "SELECT * FROM {{ ref('nope') }}",
+    )
+    .unwrap();
+    let out = run(&[]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("queries/bad.sql: ref('nope'): no query or seed is named `nope`"),
+        "{err}"
+    );
+}

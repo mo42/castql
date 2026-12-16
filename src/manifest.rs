@@ -54,6 +54,9 @@ pub struct Node {
     /// The result's columns.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub columns: Vec<Column>,
+    /// The values given to `config()` in its template.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub config: serde_json::Map<String, serde_json::Value>,
     /// Why the node did not compile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,

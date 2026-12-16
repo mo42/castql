@@ -334,7 +334,12 @@ def main():
         if my:
             q["sql"] = q["sql"].replace("$MY", my)
         with open(os.path.join(proj, "queries", q["name"] + ".sql"), "w") as f:
-            f.write(q["sql"] + "\n")
+            sql = q["sql"]
+            # Query files are Jinja templates (as in dbt): keep SQL that
+            # looks like Jinja as it is.
+            if any(m in sql for m in ("{{", "{%", "{#")):
+                sql = "{% raw %}" + sql + "{% endraw %}"
+            f.write(sql + "\n")
 
     run = subprocess.run([args.castql, "run", "--portable", "-p", proj], capture_output=True, text=True, env=env)
     errors = {}
