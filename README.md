@@ -17,8 +17,14 @@ tests agree).
 cargo build --release      # needs a C++20 compiler (GCC or Clang)
 
 castql run -p examples/shop                 # compile what changed, run every query
-castql emit -p examples/shop order_lines    # show the generated C++
+castql run -p examples/shop +top_customers  # one query and everything upstream
+castqlc emit -p examples/shop order_lines   # show the generated C++
 ```
+There are two programs. `castqlc` compiles a project into native programs
+and writes `target/manifest.json`. `castql` runs them from the manifest,
+and calls `castqlc` first when it is installed. A compiled `target/`
+directory therefore also runs on machines without a compiler
+(`castql run --no-compile`). Queries are selected with dbt's syntax.
 A project holds input files in `seeds/` and queries in `queries/*.sql`, one
 per file, named by the file. A query reads seeds and other queries by name
 (`FROM orders`), or files by path (`FROM 'data/events.parquet'`):

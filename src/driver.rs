@@ -5,18 +5,20 @@
 //!                       files, built once per compiler and flags
 //!   build/<query>.cpp   generated source (also the build cache key)
 //!   bin/<query>         the compiled, single-purpose executable
-//!   out/<query>.csv     the materialized result of the last run; queries
-//!   out/<query>.parquet that other queries read are written as Parquet
+//!   manifest.json       what was compiled, for the executor (see manifest.rs)
+//!
+//! The programs are run by the executor (exec.rs) and write
+//! `target/out/<query>.csv`, or `.parquet` for queries other queries read.
 
 use crate::compiler::{compile, Catalog};
-use crate::project::{waves, Project};
+use crate::manifest::{Column, Manifest, Node, NodeKind};
+use crate::project::Project;
 use crate::types::Schema;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
 
 pub const OUT_DIR: &str = "target/out";
 
@@ -373,14 +375,27 @@ pub fn build(
     order: &[String],
     opts: &Options,
 ) -> Result<(Vec<Built>, Failures), String> {
+    build_with_schemas(project, order, opts).map(|(b, f, _)| (b, f))
+}
+
+/// `build`, also returning the result schemas of the queries generated.
+pub fn build_with_schemas(
+    project: &Project,
+    order: &[String],
+    opts: &Options,
+) -> Result<(Vec<Built>, Failures, BTreeMap<String, Schema>), String> {
     let (gens, mut failures) = generate(project, order)?;
+    let schemas: BTreeMap<String, Schema> = gens
+        .iter()
+        .map(|g| (g.name.clone(), g.schema.clone()))
+        .collect();
     let build_dir = target_dir(project, "build");
     let bin_dir = target_dir(project, "bin");
     for d in [&build_dir, &bin_dir] {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
     if gens.is_empty() {
-        return Ok((vec![], failures));
+        return Ok((vec![], failures, schemas));
     }
     let rt = prepare_runtime(project, opts)?;
     let mut flags = opts.compile_flags();
@@ -446,7 +461,7 @@ pub fn build(
             }
         }
     }
-    Ok((built, failures))
+    Ok((built, failures, schemas))
 }
 
 fn compile_one(
@@ -504,175 +519,76 @@ fn compile_one(
     })
 }
 
-enum Outcome {
-    Ok { rows: u64, ms: u128 },
-    Failed(String),
-    Skipped(String),
-}
-
-/// Executes built queries wave by wave; queries within a wave run in parallel.
-/// A failing query causes everything downstream of it to be skipped.
-pub fn run(project: &Project, order: &[String], opts: &Options) -> Result<(), String> {
-    let (built, failures) = build(project, order, opts)?;
-    let bins: BTreeMap<&str, &Built> = built.iter().map(|b| (b.name.as_str(), b)).collect();
-    let out_dir = target_dir(project, "out");
-    std::fs::create_dir_all(&out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
-    let total = order.len();
-    let mut done = 0usize;
-    let mut bad: HashSet<String> = HashSet::new();
-    let (mut n_ok, mut n_err, mut n_skip) = (0, 0, 0);
-    for wave in waves(order, project) {
-        let jobs = opts.jobs.max(1);
-        for chunk in wave.chunks(jobs) {
-            // Queries running at the same time share the cores (unless the
-            // user chose a thread count).
-            let threads = std::env::var_os("CASTQL_THREADS").is_none().then(|| {
-                let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-                (cores / chunk.len()).max(1)
-            });
-            let outcomes: Vec<(String, Outcome)> = std::thread::scope(|s| {
-                let handles: Vec<_> = chunk
-                    .iter()
-                    .map(|name| {
-                        let failed_dep = project.models[name]
-                            .deps
-                            .iter()
-                            .find(|d| bad.contains(*d))
-                            .cloned();
-                        let bin = bins.get(name.as_str()).map(|b| b.bin.clone());
-                        let failure = failures.get(name).cloned();
-                        let out_dir = &out_dir;
-                        let root = &project.root;
-                        // A script without a query has no result file.
-                        let file = project.models[name]
-                            .query
-                            .is_some()
-                            .then(|| project.output_file(name));
-                        s.spawn(move || {
-                            match failure {
-                                Some(Failure::Error(e)) => {
-                                    return (name.clone(), Outcome::Failed(e))
-                                }
-                                Some(Failure::Skipped(d)) => {
-                                    return (name.clone(), Outcome::Skipped(d))
-                                }
-                                None => {}
-                            }
-                            if let Some(d) = failed_dep {
-                                return (name.clone(), Outcome::Skipped(d));
-                            }
-                            let bin = bin.expect("built");
-                            (
-                                name.clone(),
-                                execute(file.as_deref(), &bin, root, out_dir, threads),
-                            )
-                        })
-                    })
-                    .collect();
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            for (name, outcome) in outcomes {
-                done += 1;
-                let prefix = format!("[{done}/{total}]");
-                match outcome {
-                    Outcome::Ok { rows, ms } => {
-                        n_ok += 1;
-                        println!("{prefix} OK    {name:<28} {rows:>10} rows  {ms:>6} ms");
-                    }
-                    Outcome::Failed(err) => {
-                        n_err += 1;
-                        bad.insert(name.clone());
-                        println!(
-                            "{prefix} ERROR {name}\n        {}",
-                            err.trim().replace('\n', "\n        ")
-                        );
-                    }
-                    Outcome::Skipped(dep) => {
-                        n_skip += 1;
-                        bad.insert(name.clone());
-                        println!("{prefix} SKIP  {name:<28} (upstream `{dep}` failed)");
-                    }
+/// Compiles the whole project and writes `target/manifest.json`. Nodes that
+/// fail to compile are recorded in the manifest with their error.
+pub fn compile_project(
+    project: &Project,
+    opts: &Options,
+) -> Result<(Manifest, Vec<Built>, Failures), String> {
+    let order = project.execution_order(&[])?;
+    let (built, failures, schemas) = build_with_schemas(project, &order, opts)?;
+    let rel = |p: &Path| -> String {
+        p.strip_prefix(&project.root)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let mut manifest = Manifest::new();
+    for name in &order {
+        let model = &project.models[name];
+        let output = model
+            .query
+            .is_some()
+            .then(|| format!("{OUT_DIR}/{}", project.output_file(name)));
+        // The output in the other format, from before the query gained or
+        // lost its readers, is stale.
+        if let Some(out) = &output {
+            let dst = project.root.join(out);
+            for ext in ["csv", "parquet"] {
+                let other = dst.with_extension(ext);
+                if other != dst {
+                    let _ = std::fs::remove_file(other);
                 }
             }
         }
-    }
-    println!("Done. OK={n_ok} ERROR={n_err} SKIP={n_skip}");
-    if n_err > 0 || n_skip > 0 {
-        Err(format!(
-            "{} quer{} did not complete",
-            n_err + n_skip,
-            if n_err + n_skip == 1 { "y" } else { "ies" }
-        ))
-    } else {
-        Ok(())
-    }
-}
-
-/// Runs a query's binary, writing `out_dir/file` (CSV or Parquet, by its
-/// extension), if the query has a result.
-fn execute(
-    file: Option<&str>,
-    bin: &Path,
-    root: &Path,
-    out_dir: &Path,
-    threads: Option<usize>,
-) -> Outcome {
-    let start = Instant::now();
-    let mut cmd = Command::new(bin);
-    cmd.current_dir(root);
-    if let Some(t) = threads {
-        cmd.env("CASTQL_THREADS", t.to_string());
-    }
-    let Some(file) = file else {
-        // A script: it prints the rows its last statement affected.
-        let output = match cmd.output() {
-            Ok(o) => o,
-            Err(e) => return Outcome::Failed(format!("cannot execute {}: {e}", bin.display())),
+        let columns = schemas
+            .get(name)
+            .filter(|_| model.query.is_some())
+            .map(|s| {
+                s.cols
+                    .iter()
+                    .map(|c| Column {
+                        name: c.name.clone(),
+                        ty: c.ty.sql_name(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (error, skipped) = match failures.get(name) {
+            Some(Failure::Error(e)) => (Some(e.clone()), None),
+            Some(Failure::Skipped(d)) => (None, Some(d.clone())),
+            None => (None, None),
         };
-        let ms = start.elapsed().as_millis();
-        if !output.status.success() {
-            let mut msg = String::from_utf8_lossy(&output.stderr).to_string();
-            if msg.trim().is_empty() {
-                msg = format!("exited with {}", output.status);
-            }
-            return Outcome::Failed(msg);
-        }
-        let rows = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse()
-            .unwrap_or(0);
-        return Outcome::Ok { rows, ms };
-    };
-    let tmp = out_dir.join(format!(".{file}.tmp"));
-    let dst = out_dir.join(file);
-    cmd.arg(&tmp);
-    let output = match cmd.output() {
-        Ok(o) => o,
-        Err(e) => return Outcome::Failed(format!("cannot execute {}: {e}", bin.display())),
-    };
-    let ms = start.elapsed().as_millis();
-    if !output.status.success() {
-        let _ = std::fs::remove_file(&tmp);
-        let mut msg = String::from_utf8_lossy(&output.stderr).to_string();
-        if msg.trim().is_empty() {
-            msg = format!("exited with {}", output.status);
-        }
-        return Outcome::Failed(msg);
+        manifest.nodes.insert(
+            name.clone(),
+            Node {
+                kind: NodeKind::Model,
+                path: model.path.to_string_lossy().into_owned(),
+                deps: model.deps.iter().cloned().collect(),
+                bin: built.iter().find(|b| &b.name == name).map(|b| rel(&b.bin)),
+                output,
+                writes: project
+                    .tables
+                    .values()
+                    .filter(|t| &t.owner == name)
+                    .map(|t| t.path.clone())
+                    .collect(),
+                columns,
+                error,
+                skipped,
+            },
+        );
     }
-    if let Err(e) = std::fs::rename(&tmp, &dst) {
-        return Outcome::Failed(format!("{}: {e}", dst.display()));
-    }
-    // The output in the other format, from before the query gained or lost
-    // its readers, is stale.
-    for ext in ["csv", "parquet"] {
-        let other = dst.with_extension(ext);
-        if other != dst {
-            let _ = std::fs::remove_file(other);
-        }
-    }
-    let rows = String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse()
-        .unwrap_or(0);
-    Outcome::Ok { rows, ms }
+    manifest.save(&project.root)?;
+    Ok((manifest, built, failures))
 }

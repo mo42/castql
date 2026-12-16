@@ -22,9 +22,10 @@
 //! a file (`target/out/<name>.parquet`, or the file a quoted path names);
 //! one query writes it, and queries reading it run after that query.
 
+pub use crate::graph::topo_sort;
 use sqlparser::ast::{self, ObjectName, Query, SetExpr, Statement, TableFactor, TableWithJoins};
 use sqlparser::parser::Parser;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 pub struct Model {
@@ -434,73 +435,6 @@ impl Project {
         }
         Ok(full.into_iter().filter(|n| wanted.contains(n)).collect())
     }
-}
-
-/// Topological sort (dependencies first) with cycle detection. Output order is
-/// deterministic: among independent queries, alphabetical.
-pub fn topo_sort(deps: &BTreeMap<&str, Vec<&str>>) -> Result<Vec<String>, String> {
-    #[derive(Clone, Copy, PartialEq)]
-    enum Mark {
-        Visiting,
-        Done,
-    }
-    fn visit<'a>(
-        n: &'a str,
-        deps: &BTreeMap<&'a str, Vec<&'a str>>,
-        marks: &mut HashMap<&'a str, Mark>,
-        path: &mut Vec<&'a str>,
-        out: &mut Vec<String>,
-    ) -> Result<(), String> {
-        match marks.get(n) {
-            Some(Mark::Done) => return Ok(()),
-            Some(Mark::Visiting) => {
-                let start = path.iter().position(|p| *p == n).unwrap();
-                let mut cycle: Vec<&str> = path[start..].to_vec();
-                cycle.push(n);
-                return Err(format!("dependency cycle detected: {}", cycle.join(" -> ")));
-            }
-            None => {}
-        }
-        marks.insert(n, Mark::Visiting);
-        path.push(n);
-        let mut ds = deps.get(n).cloned().unwrap_or_default();
-        ds.sort();
-        for d in ds {
-            visit(d, deps, marks, path, out)?;
-        }
-        path.pop();
-        marks.insert(n, Mark::Done);
-        out.push(n.to_string());
-        Ok(())
-    }
-    let mut marks = HashMap::new();
-    let mut out = vec![];
-    for n in deps.keys() {
-        visit(n, deps, &mut marks, &mut vec![], &mut out)?;
-    }
-    Ok(out)
-}
-
-/// Groups an execution order into waves; all queries of a wave only depend on
-/// queries of earlier waves and can therefore run in parallel.
-pub fn waves(order: &[String], project: &Project) -> Vec<Vec<String>> {
-    let mut level: HashMap<&str, usize> = HashMap::new();
-    let mut out: Vec<Vec<String>> = vec![];
-    for n in order {
-        let l = project.models[n]
-            .deps
-            .iter()
-            .filter_map(|d| level.get(d.as_str()))
-            .map(|l| l + 1)
-            .max()
-            .unwrap_or(0);
-        level.insert(n, l);
-        if out.len() <= l {
-            out.resize(l + 1, vec![]);
-        }
-        out[l].push(n.clone());
-    }
-    out
 }
 
 /// Collects the tables a script statement reads (see `collect_query`).

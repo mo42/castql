@@ -10,6 +10,19 @@ description = "Compile SQL queries into native programs and run them as a pipeli
 pre-commit-hooks = "0.3"
 csv = "1.3"
 sqlparser = { version = "0.64.0", features = ["visitor"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 
 [package.metadata.precommit]
 fmt = "cargo fmt"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "castqlc"
+path = "src/bin/castqlc.rs"
+
+[[bin]]
+name = "castql"
+path = "src/bin/castql.rs"

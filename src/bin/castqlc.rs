@@ -1,48 +1,28 @@
-mod binder;
-mod codegen;
-mod collate;
-mod compiler;
-mod dialect;
-mod dml;
-mod driver;
-mod duckdb;
-mod functions;
-mod ir;
-mod json;
-mod minire;
-mod mysql;
-mod nested;
-mod optimizer;
-mod parquet;
-mod postgres;
-mod project;
-mod source;
-mod sqlite;
-mod temporal;
-mod types;
-mod xlsx;
+//! castqlc: compiles a project into native programs and writes
+//! `target/manifest.json`, which `castql` runs.
 
-use driver::Options;
-use project::Project;
+use castql::driver::{self, Options};
+use castql::project::{self, Project};
+use castql::source;
 use std::path::PathBuf;
 use std::process;
 
 const USAGE: &str = "\
-castql - build and run pipelines of SQL queries, each compiled to a native program
+castqlc - compile a project of SQL queries into native programs
 
 USAGE:
-    castql <COMMAND> [OPTIONS] [QUERY...]
+    castqlc <COMMAND> [OPTIONS] [QUERY...]
 
 COMMANDS:
-    run      Build (if needed) and run queries in dependency order
-    build    Compile queries into native binaries without running them
+    compile  Compile every query (what changed) and write target/manifest.json,
+             which `castql run` executes
     graph    Show the dependency graph, execution order and output schemas
     explain  Print the optimized logical plan of one query
     emit     Print the generated C++ program of one query
     clean    Remove the target directory
 
-    QUERY selects queries by name (or path to the .sql file); their upstream
-    dependencies are always included. Without QUERY, all queries are selected.
+    QUERY selects queries by name (or path to the .sql file) for graph,
+    explain and emit; their upstream dependencies are included.
 
 OPTIONS:
     -p, --project <DIR>   Project root (default: current directory)
@@ -51,14 +31,25 @@ OPTIONS:
         --portable        Do not optimize for the local CPU (-march=native)
         --dynamic         Link binaries dynamically (default: statically, when
                           the static C and C++ libraries are installed)
+    -q, --quiet           compile: print nothing but errors that stop it
     -h, --help            Show this help
+
+EXIT STATUS:
+    0 success, 1 some queries failed to compile (recorded in the manifest),
+    2 usage error, 3 the project could not be compiled at all
 ";
+
+/// Exit status when queries failed but the manifest was written.
+const EXIT_FAILURES: i32 = 1;
+const EXIT_USAGE: i32 = 2;
+const EXIT_FATAL: i32 = 3;
 
 struct Cli {
     command: String,
     project: PathBuf,
     models: Vec<String>,
     opts: Options,
+    quiet: bool,
 }
 
 fn parse_args() -> Result<Cli, String> {
@@ -66,6 +57,7 @@ fn parse_args() -> Result<Cli, String> {
     let mut command = None;
     let mut project = PathBuf::from(".");
     let mut models = vec![];
+    let mut quiet = false;
     let mut opts = Options {
         cxx: std::env::var("CXX").unwrap_or_else(|_| "c++".into()),
         native: true,
@@ -84,6 +76,7 @@ fn parse_args() -> Result<Cli, String> {
                 opts.jobs = value(&a)?.parse().map_err(|_| "invalid --jobs value")?
             }
             "--cxx" => opts.cxx = value(&a)?,
+            "-q" | "--quiet" => quiet = true,
             "--portable" => opts.native = false,
             "--static" => opts.static_link = true,
             "--dynamic" => opts.static_link = false,
@@ -111,6 +104,7 @@ fn parse_args() -> Result<Cli, String> {
         project,
         models,
         opts,
+        quiet,
     })
 }
 
@@ -119,16 +113,22 @@ fn main() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("error: {e}\n\n{USAGE}");
-            process::exit(2);
+            process::exit(EXIT_USAGE);
         }
     };
-    if let Err(e) = run(&cli) {
-        eprintln!("error: {e}");
-        process::exit(1);
+    match run(&cli) {
+        Ok(0) => {}
+        Ok(code) => process::exit(code),
+        Err(e) => {
+            eprintln!("error: {e}");
+            process::exit(EXIT_FATAL);
+        }
     }
 }
 
-fn run(cli: &Cli) -> Result<(), String> {
+/// Runs the command; returns the exit status (errors that stop the whole
+/// command are `Err`).
+fn run(cli: &Cli) -> Result<i32, String> {
     if cli.command == "clean" {
         let target = cli.project.join("target");
         for sub in ["build", "bin", "out"] {
@@ -137,7 +137,11 @@ fn run(cli: &Cli) -> Result<(), String> {
                 std::fs::remove_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
             }
         }
-        return Ok(());
+        let manifest = cli.project.join(castql::manifest::MANIFEST_PATH);
+        if manifest.is_file() {
+            std::fs::remove_file(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+        }
+        return Ok(0);
     }
     let project = Project::load(&cli.project)?;
     if project.models.is_empty() {
@@ -146,40 +150,43 @@ fn run(cli: &Cli) -> Result<(), String> {
             project.root.display()
         ));
     }
-    let order = project.execution_order(&cli.models)?;
     match cli.command.as_str() {
-        "build" => {
+        "compile" | "build" => {
+            if !cli.models.is_empty() {
+                return Err(format!(
+                    "{} compiles the whole project; select queries when running them",
+                    cli.command
+                ));
+            }
             let start = std::time::Instant::now();
-            let (built, failures) = driver::build(&project, &order, &cli.opts)?;
-            for b in &built {
-                let state = if b.cached { "up to date" } else { "compiled" };
-                let bin = b.bin.strip_prefix(&project.root).unwrap_or(&b.bin);
+            let (_, built, failures) = driver::compile_project(&project, &cli.opts)?;
+            if !cli.quiet {
+                for b in &built {
+                    let state = if b.cached { "up to date" } else { "compiled" };
+                    let bin = b.bin.strip_prefix(&project.root).unwrap_or(&b.bin);
+                    println!(
+                        "{:<28} {:>8} KiB  {state:<10}  {}",
+                        b.name,
+                        (b.size + 1023) / 1024,
+                        bin.display()
+                    );
+                }
+                report_failures(&failures);
                 println!(
-                    "{:<28} {:>8} KiB  {state:<10}  {}",
-                    b.name,
-                    (b.size + 1023) / 1024,
-                    bin.display()
+                    "Compiled {} quer{} in {:.1}s",
+                    built.len(),
+                    if built.len() == 1 { "y" } else { "ies" },
+                    start.elapsed().as_secs_f64()
                 );
             }
-            report_failures(&failures);
-            println!(
-                "Built {} quer{} in {:.1}s",
-                built.len(),
-                if built.len() == 1 { "y" } else { "ies" },
-                start.elapsed().as_secs_f64()
-            );
-            if failures.is_empty() {
-                Ok(())
+            Ok(if failures.is_empty() {
+                0
             } else {
-                Err(format!(
-                    "{} quer{} failed to build",
-                    failures.len(),
-                    if failures.len() == 1 { "y" } else { "ies" }
-                ))
-            }
+                EXIT_FAILURES
+            })
         }
-        "run" => driver::run(&project, &order, &cli.opts),
         "graph" => {
+            let order = project.execution_order(&cli.models)?;
             let (gens, failures) = driver::generate(&project, &order)?;
             for (i, g) in gens.iter().enumerate() {
                 let m = &project.models[&g.name];
@@ -205,12 +212,17 @@ fn run(cli: &Cli) -> Result<(), String> {
                 }
             }
             report_failures(&failures);
-            Ok(())
+            Ok(if failures.is_empty() {
+                0
+            } else {
+                EXIT_FAILURES
+            })
         }
         "emit" | "explain" => {
             if cli.models.len() != 1 {
                 return Err(format!("{} needs exactly one query", cli.command));
             }
+            let order = project.execution_order(&cli.models)?;
             let (gens, failures) = driver::generate(&project, &order)?;
             let (name, _) = project::lookup(&project.models, &cli.models[0]).unwrap();
             let Some(g) = gens.iter().find(|g| &g.name == name) else {
@@ -225,7 +237,7 @@ fn run(cli: &Cli) -> Result<(), String> {
                     &g.plan
                 }
             );
-            Ok(())
+            Ok(0)
         }
         other => Err(format!("unknown command `{other}`")),
     }

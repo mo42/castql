@@ -25,14 +25,29 @@ WHERE o.day >= '2024-01-01'
 cycles (`dependency cycle detected: a -> b -> a`).
 
 ```sh
-castql run   -p examples/shop                     # build what changed, run everything
-castql run   -p examples/shop customer_revenue    # one query and what it reads
-castql build -p examples/shop                     # compile only
-castql graph -p examples/shop                     # order, dependencies, schemas
-castql emit  -p examples/shop order_lines         # the generated C++
-castql explain -p examples/shop order_lines       # the optimized plan
-castql clean -p examples/shop
+castql run   -p examples/shop                     # compile what changed, run everything
+castql run   -p examples/shop customer_revenue    # just this query
+castql run   -p examples/shop +customer_revenue   # this query and what it reads
+castql run   -p examples/shop order_lines+        # this query and what reads it
+castql run   -p examples/shop --exclude top_customers
+castql ls    -p examples/shop +top_customers      # what would run, in order
+castqlc compile -p examples/shop                  # compile only
+castqlc graph -p examples/shop                    # order, dependencies, schemas
+castqlc emit  -p examples/shop order_lines        # the generated C++
+castqlc explain -p examples/shop order_lines      # the optimized plan
+castqlc clean -p examples/shop
 ```
+`castqlc` compiles the whole project and writes `target/manifest.json`: each
+query's program, its output file, its dependencies and its schema, or the
+error it failed with. `castql` runs the programs from the manifest. Before
+that, it calls `castqlc compile` when `castqlc` is installed (next to
+`castql`, on `PATH`, or as `$CASTQLC`) and `--no-compile` is not given. It
+passes the commands `compile`, `graph`, `emit`, `explain` and `clean` on to
+`castqlc`.
+
+Selection follows dbt. A query that is not selected does not run, and the
+queries reading it use its output from an earlier run. If that output is
+missing, `castql` stops before running anything.
 ```text
 $ castql run -p examples/shop
 [1/6] OK    stg_orders                            8 rows       1 ms
@@ -204,7 +219,9 @@ Compilation runs in stages, each in its own module:
 `src/dml.rs` compiles scripts: each statement becomes a query that gives the
 table's new contents. `src/source.rs` resolves inputs (the place to add a
 new kind); `src/types.rs`, `src/parquet.rs`, `src/json.rs`, `src/xlsx.rs` and
-the database modules work out schemas; `src/driver.rs` compiles and runs.
+the database modules work out schemas; `src/driver.rs` compiles and writes
+the manifest (`src/manifest.rs`), and `src/exec.rs` runs it, using only the
+manifest and `src/graph.rs`.
 
 The runtime in `runtime/` is embedded in `castql`: a header with the templates
 and hot functions, and two `.cpp` files that are compiled once per compiler

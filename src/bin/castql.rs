@@ -1,0 +1,190 @@
+//! castql: runs a compiled project from `target/manifest.json`, compiling it
+//! first with `castqlc` when that is installed.
+
+use castql::exec;
+use castql::manifest::Manifest;
+use std::path::{Path, PathBuf};
+use std::process::{self, Command};
+
+const USAGE: &str = "\
+castql - run a project of SQL queries, each compiled to a native program
+
+USAGE:
+    castql <COMMAND> [OPTIONS] [SELECTOR...]
+
+COMMANDS:
+    run      Run the selected queries in dependency order
+    build    Same as run (for now)
+    ls       List the selected queries in execution order
+
+    Before running, castql compiles what changed with castqlc (found next
+    to castql, else on PATH), unless --no-compile is given. The commands
+    compile, graph, explain, emit and clean are passed on to castqlc.
+
+SELECTORS (as in dbt; without any, every query is selected):
+    name         the query (or the path of its .sql file)
+    +name        the query and everything upstream of it
+    name+        the query and everything downstream of it
+    2+name+1     the same, to a depth
+    Queries that are not selected are not run: queries reading them use
+    their output from an earlier run.
+
+OPTIONS:
+    -p, --project <DIR>     Project root (default: current directory)
+    -s, --select <SEL>      Select queries (repeatable; same as SELECTOR)
+        --exclude <SEL>     Leave queries out (repeatable)
+    -j, --jobs <N>          Parallel jobs (default: CPU count)
+        --no-compile        Run target/manifest.json as it is
+        --cxx <PATH>, --portable, --dynamic
+                            Passed on to castqlc
+    -h, --help              Show this help
+";
+
+const COMPILER_COMMANDS: [&str; 5] = ["compile", "graph", "explain", "emit", "clean"];
+
+struct Cli {
+    command: String,
+    project: PathBuf,
+    select: Vec<String>,
+    exclude: Vec<String>,
+    jobs: usize,
+    compile: bool,
+    /// Options passed on to castqlc.
+    compiler_args: Vec<String>,
+}
+
+fn parse_args(args: &[String]) -> Result<Cli, String> {
+    let mut args = args.iter().cloned();
+    let mut cli = Cli {
+        command: String::new(),
+        project: PathBuf::from("."),
+        select: vec![],
+        exclude: vec![],
+        jobs: std::thread::available_parallelism().map_or(4, |n| n.get()),
+        compile: true,
+        compiler_args: vec![],
+    };
+    while let Some(a) = args.next() {
+        let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
+        match a.as_str() {
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                process::exit(0);
+            }
+            "-p" | "--project" => cli.project = PathBuf::from(value(&a)?),
+            "-s" | "--select" | "-m" | "--models" => cli.select.push(value(&a)?),
+            "--exclude" => cli.exclude.push(value(&a)?),
+            "-j" | "--jobs" => {
+                let v = value(&a)?;
+                cli.jobs = v.parse().map_err(|_| "invalid --jobs value")?;
+                cli.compiler_args.extend([a, v]);
+            }
+            "--no-compile" => cli.compile = false,
+            "--cxx" => {
+                let v = value(&a)?;
+                cli.compiler_args.extend([a, v]);
+            }
+            "--portable" | "--dynamic" | "--static" => cli.compiler_args.push(a),
+            s if s.starts_with('-') => return Err(format!("unknown option `{s}`")),
+            _ if cli.command.is_empty() => cli.command = a,
+            _ => cli.select.push(a),
+        }
+    }
+    if cli.command.is_empty() {
+        return Err("missing command".into());
+    }
+    Ok(cli)
+}
+
+/// castqlc: `$CASTQLC`, else next to this program, else on PATH.
+fn find_castqlc() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("CASTQLC") {
+        return Some(PathBuf::from(p));
+    }
+    let name = format!("castqlc{}", std::env::consts::EXE_SUFFIX);
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join(&name)));
+    sibling.filter(|p| p.is_file()).or_else(|| {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|d| d.join(&name))
+            .find(|p| p.is_file())
+    })
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Compiler commands go to castqlc unchanged.
+    if let Some(cmd) = args.iter().find(|a| !a.starts_with('-')) {
+        if COMPILER_COMMANDS.contains(&cmd.as_str()) {
+            let Some(castqlc) = find_castqlc() else {
+                eprintln!("error: `{cmd}` needs castqlc, which is not installed");
+                process::exit(2);
+            };
+            let status = Command::new(&castqlc).args(&args).status();
+            match status {
+                Ok(s) => process::exit(s.code().unwrap_or(1)),
+                Err(e) => {
+                    eprintln!("error: cannot run {}: {e}", castqlc.display());
+                    process::exit(2);
+                }
+            }
+        }
+    }
+    let cli = match parse_args(&args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}\n\n{USAGE}");
+            process::exit(2);
+        }
+    };
+    if let Err(e) = run(&cli) {
+        eprintln!("error: {e}");
+        process::exit(1);
+    }
+}
+
+/// Compiles the project with castqlc, if installed. Queries that fail to
+/// compile are recorded in the manifest and reported when run.
+fn compile(cli: &Cli, root: &Path) -> Result<(), String> {
+    let Some(castqlc) = find_castqlc() else {
+        if root.join(castql::manifest::MANIFEST_PATH).is_file() {
+            return Ok(());
+        }
+        return Err("castqlc is not installed and the project has no target/manifest.json".into());
+    };
+    let status = Command::new(&castqlc)
+        .args(["compile", "--quiet", "-p"])
+        .arg(root)
+        .args(&cli.compiler_args)
+        .status()
+        .map_err(|e| format!("cannot run {}: {e}", castqlc.display()))?;
+    match status.code() {
+        Some(0) | Some(1) => Ok(()),
+        _ => Err("compilation failed".into()),
+    }
+}
+
+fn run(cli: &Cli) -> Result<(), String> {
+    if !["run", "build", "ls"].contains(&cli.command.as_str()) {
+        return Err(format!("unknown command `{}`", cli.command));
+    }
+    let root = cli
+        .project
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", cli.project.display()))?;
+    if cli.compile {
+        compile(cli, &root)?;
+    }
+    let manifest = Manifest::load(&root)?;
+    let order = exec::plan(&manifest, &cli.select, &cli.exclude)?;
+    match cli.command.as_str() {
+        "ls" => {
+            for name in &order {
+                println!("{name}");
+            }
+            Ok(())
+        }
+        _ => exec::run(&root, &manifest, &order, &exec::Options { jobs: cli.jobs }),
+    }
+}
