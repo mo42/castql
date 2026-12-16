@@ -144,14 +144,51 @@ that projects written for dbt-duckdb run unchanged:
   the target is an in-memory DuckDB database named `dev`.
 - **Rendering**: all YAML files are rendered with `env_var()` and `var()`
   first, as in dbt.
-- **Models**: `enabled: false` leaves a model out. Every other
-  materialization still writes a file to `target/out/`.
+- **Models**: `enabled: false` leaves a model out. How a model is
+  written follows its `materialized` config (see below).
 - **Output**: compiled SQL goes to `target/compiled/<project>/…`, as in
   dbt. castql's manifest is `target/castql_manifest.json`, so it doesn't
   collide with dbt's own `target/manifest.json`.
 
 ```sh
 castql run --project-dir my_dbt_project --target dev -s "tag:daily+" --vars '{start: 2024-01-01}'
+```
+
+### Materializations
+The default is `view`, as in dbt. Queries outside dbt projects default to
+`table`.
+
+| `materialized` | What castql does |
+|---|---|
+| `table` | Writes `target/out/<name>.parquet` if other queries read it, else `.csv` |
+| `view` | Inlined into the models that read it: compiled into their programs, so it has no program or file of its own. A view that no model reads is written like a table |
+| `ephemeral` | Always inlined, never written |
+| `incremental` | See below |
+| `external` | Writes dbt-duckdb's `location` (by default `<external_root>/<name>.<format>`), as `format` `parquet` (the default) or `csv`; readers read that file |
+
+- **Inlining** fuses a view into each reader, so the optimizer works on
+  the whole query. It also means that `castql run -s stg_orders` does
+  nothing visible for an inlined view.
+- **Incremental models** get two programs, both in the manifest:
+  - The first run, and any run with `--full-refresh`, runs the model as
+    written (`is_incremental()` is false).
+  - Later runs render it with `is_incremental()` true and `{{ this }}`
+    naming the previous output. The new rows are then merged as
+    `incremental_strategy` says: `delete+insert` (dbt-duckdb's default,
+    keyed by `unique_key`, honouring `incremental_predicates`), `append`,
+    or `merge` (with a `unique_key`, replacing whole rows).
+  - Both runs must give the same columns and types. A model whose columns
+    change needs `--full-refresh`.
+- **Publishing**: when the profile's target has a database file (`path`),
+  each run copies the results of the models it ran into that database,
+  as dbt-duckdb leaves them: tables, and views over external files.
+  - This needs libduckdb (see Inputs).
+  - `--no-publish` skips it.
+  - Inlined views are not published.
+
+```sh
+castql build                    # incremental models build on their last output
+castql build --full-refresh     # rebuild them from scratch
 ```
 
 ## Data tests

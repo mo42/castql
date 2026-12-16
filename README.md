@@ -36,8 +36,10 @@ GROUP BY ALL
 ```
 Query files are Jinja templates, as in dbt: `{{ ref('orders') }}`, macros,
 `var()`, `config()`. A folder with a `dbt_project.yml` is read as a dbt
-project (sources, configs, profiles, data tests), with the goal that
-dbt-duckdb projects run unchanged. `castql build` runs models and their
+project (sources, configs, profiles, data tests, materializations including
+incremental models), with the goal that dbt-duckdb projects run unchanged.
+Views and ephemeral models are compiled into the models that read them, and
+results are published to the profile's DuckDB database. `castql build` runs models and their
 tests. `tests/dbt/` compares castql's models and test results with
 dbt-duckdb's.
 Results go to `target/out/`, and the programs in `target/bin/` also run on

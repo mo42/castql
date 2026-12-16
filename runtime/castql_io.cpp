@@ -3092,6 +3092,7 @@ struct DuckApi {
   void (*close)(void**);
   void (*free)(void*);
   char* (*value_varchar)(void*, uint64_t, uint64_t);
+  uint64_t (*row_count)(void*);
 };
 
 const DuckApi& libduckdb() {
@@ -3120,6 +3121,7 @@ const DuckApi& libduckdb() {
     sym(a.close, "duckdb_close");
     sym(a.free, "duckdb_free");
     sym(a.value_varchar, "duckdb_value_varchar");
+    sym(a.row_count, "duckdb_row_count");
     return a;
   }();
   return api;
@@ -3176,6 +3178,64 @@ const std::string& duckdb_export(const char* path, const char* sql) {
   d.close(&db);
   duck_files.push_back(out);
   return duck_files.back();
+}
+
+void duckdb_execute(const char* path, const std::vector<std::pair<std::string, std::string>>& drops,
+                    const std::string& sql) {
+  const DuckApi& d = libduckdb();
+  void* db = nullptr;
+  char* err = nullptr;
+  if (d.open_ext(path, &db, nullptr, &err) != 0) {
+    std::string m = err ? err : "unknown error";
+    if (err)
+      d.free(err);
+    fail(std::string(path) + ": " + m);
+  }
+  void* conn = nullptr;
+  if (d.connect(db, &conn) != 0)
+    fail(std::string(path) + ": could not connect");
+  auto lit = [](const std::string& s) {
+    std::string o = "'";
+    for (char c : s)
+      o += c == '\'' ? std::string("''") : std::string(1, c);
+    return o + "'";
+  };
+  auto ident = [](const std::string& s) {
+    std::string o = "\"";
+    for (char c : s)
+      o += c == '"' ? std::string("\"\"") : std::string(1, c);
+    return o + "\"";
+  };
+  // Drops the objects about to be replaced, whichever kind they are (DuckDB
+  // does not replace a view with a table, or the reverse).
+  std::string all = "BEGIN;\n";
+  for (const auto& [schema, name] : drops) {
+    std::string q = "SELECT table_type FROM information_schema.tables WHERE table_schema = " +
+                    lit(schema) + " AND table_name = " + lit(name);
+    alignas(16) unsigned char r[64] = {};
+    if (d.query(conn, q.c_str(), r) == 0 && d.row_count(r) > 0) {
+      char* t = d.value_varchar(r, 0, 0);
+      std::string type = t ? t : "";
+      if (t)
+        d.free(t);
+      all += std::string(type == "VIEW" ? "DROP VIEW " : "DROP TABLE ") + ident(schema) + "." +
+             ident(name) + ";\n";
+    }
+    d.destroy_result(r);
+  }
+  all += sql + "\nCOMMIT;\n";
+  alignas(16) unsigned char res[64] = {}; // duckdb_result (six words)
+  if (d.query(conn, all.c_str(), res) != 0) {
+    const char* e = d.result_error(res);
+    std::string m = e ? e : "unknown error";
+    d.destroy_result(res);
+    d.disconnect(&conn);
+    d.close(&db);
+    fail(std::string(path) + ": " + m);
+  }
+  d.destroy_result(res);
+  d.disconnect(&conn);
+  d.close(&db);
 }
 
 std::string json_serialize_sql_f::operator()(std::string_view sql) const {

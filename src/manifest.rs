@@ -10,7 +10,7 @@ use std::path::Path;
 
 pub const MANIFEST_PATH: &str = "target/castql_manifest.json";
 /// Bumped when the format changes incompatibly.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Manifest {
@@ -19,6 +19,21 @@ pub struct Manifest {
     pub castql_version: String,
     /// Nodes by name.
     pub nodes: BTreeMap<String, Node>,
+    /// The DuckDB database the models' results are copied into after a run
+    /// (a dbt-duckdb profile's `path`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish: Option<Publish>,
+}
+
+/// Where and how results are published (see `Manifest::publish`).
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Publish {
+    /// The database file, relative to the project root (or absolute).
+    pub database: String,
+    /// The schema the tables are created in.
+    pub schema: String,
+    /// The program that runs SQL on it (target/bin/__castql_publish).
+    pub bin: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +116,20 @@ pub struct Node {
     /// The program; absent when the node did not compile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bin: Option<String>,
+    /// An incremental model's program for runs on top of its previous
+    /// output (the other runs use `bin`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin_incremental: Option<String>,
+    /// dbt's materialization: table, view, ephemeral, incremental, external.
+    #[serde(default = "table")]
+    pub materialized: String,
+    /// Inlined into the models that read it (a view or ephemeral model): it
+    /// has no program and no output.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inlined: bool,
+    /// The output's format: csv or parquet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
     /// The file the program writes its result to (passed as its argument);
     /// absent for a script without a final query.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -131,6 +160,7 @@ impl Manifest {
             format_version: FORMAT_VERSION,
             castql_version: env!("CARGO_PKG_VERSION").to_string(),
             nodes: BTreeMap::new(),
+            publish: None,
         }
     }
 
@@ -201,6 +231,10 @@ pub fn utc_timestamp(secs: u64) -> String {
         rem % 3600 / 60,
         rem % 60
     )
+}
+
+fn table() -> String {
+    "table".into()
 }
 
 #[cfg(test)]

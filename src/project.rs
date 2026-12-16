@@ -82,6 +82,35 @@ pub struct Project {
     pub tables: BTreeMap<String, Table>,
     /// Renders templates (see jinja.rs).
     pub renderer: crate::jinja::Renderer,
+    /// The profile's target (dbt projects; else an in-memory DuckDB).
+    pub target: crate::dbt::Target,
+}
+
+/// How a model is materialized: dbt's `materialized`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Materialized {
+    Table,
+    /// Inlined into the models that read it; written like a table when no
+    /// model reads it.
+    View,
+    /// Always inlined: never written.
+    Ephemeral,
+    /// Merged into its previous output (see driver.rs).
+    Incremental,
+    /// Written to a file of its own (dbt-duckdb's `location`).
+    External,
+}
+
+impl Materialized {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Materialized::Table => "table",
+            Materialized::View => "view",
+            Materialized::Ephemeral => "ephemeral",
+            Materialized::Incremental => "incremental",
+            Materialized::External => "external",
+        }
+    }
 }
 
 /// A table a script writes.
@@ -491,6 +520,7 @@ impl Project {
             ),
         };
         let databases = target.databases()?;
+        let profile_target = target.clone();
         let macros = crate::jinja::Macros::load(&root, &macro_dirs)?;
         let renderer = crate::jinja::Renderer::new(
             macros,
@@ -822,26 +852,156 @@ impl Project {
             seeds,
             tables,
             renderer,
+            target: profile_target,
         })
+    }
+
+    /// How a query is materialized: its `materialized` config, by default
+    /// `view` in a dbt project (as in dbt) and `table` otherwise.
+    pub fn materialization(&self, name: &str) -> Result<Materialized, String> {
+        let m = &self.models[name];
+        if m.test.is_some() {
+            return Ok(Materialized::Table);
+        }
+        let default = if self.is_dbt { "view" } else { "table" };
+        let value = m.config.get("materialized");
+        match value.and_then(|v| v.as_str()).unwrap_or(default) {
+            "table" => Ok(Materialized::Table),
+            "view" => Ok(Materialized::View),
+            "ephemeral" => Ok(Materialized::Ephemeral),
+            "incremental" => Ok(Materialized::Incremental),
+            "external" => Ok(Materialized::External),
+            other => Err(format!(
+                "materialization `{other}` is not supported (table, view, ephemeral, \
+                 incremental, external)"
+            )),
+        }
+    }
+
+    /// The DuckDB database file results are published to: the target's
+    /// `path` (dbt-duckdb), unless the database is in memory.
+    pub fn publish_database(&self) -> Option<String> {
+        let path = self.target.fields.get("path")?.as_str()?;
+        (!path.is_empty() && path != ":memory:" && !path.starts_with("md:"))
+            .then(|| path.to_string())
+    }
+
+    /// Whether a query is inlined into its readers rather than written:
+    /// an ephemeral model, or a view that another model reads.
+    pub fn is_inlined(&self, name: &str) -> bool {
+        match self.materialization(name) {
+            Ok(Materialized::Ephemeral) => true,
+            Ok(Materialized::View) => self
+                .models
+                .values()
+                .any(|m| m.test.is_none() && m.deps.contains(name)),
+            _ => false,
+        }
+    }
+
+    /// The file a query's result is written to, relative to the project
+    /// root (none for an inlined query), and its format.
+    pub fn output(&self, name: &str) -> Option<(String, crate::source::Format)> {
+        use crate::source::Format;
+        let out = crate::driver::OUT_DIR;
+        if self.is_inlined(name) {
+            return None;
+        }
+        if self.models[name].test.is_some() {
+            // A test's failing rows.
+            return Some((format!("{out}/tests/{name}.csv"), Format::Csv));
+        }
+        match self.materialization(name) {
+            Ok(Materialized::External) => {
+                let (path, csv) = self.external_location(name);
+                Some((path, if csv { Format::Csv } else { Format::Parquet }))
+            }
+            // It reads its previous output.
+            Ok(Materialized::Incremental) => {
+                Some((format!("{out}/{name}.parquet"), Format::Parquet))
+            }
+            _ if self.is_upstream(name) => Some((format!("{out}/{name}.parquet"), Format::Parquet)),
+            _ => Some((format!("{out}/{name}.csv"), Format::Csv)),
+        }
+    }
+
+    /// An external model's file, as dbt-duckdb names it: its `location`, by
+    /// default `<external_root>/<name>.<format>`; and whether it is CSV.
+    fn external_location(&self, name: &str) -> (String, bool) {
+        let config = &self.models[name].config;
+        let location = config.get("location").and_then(|v| v.as_str());
+        let format = config
+            .get("format")
+            .and_then(|v| v.as_str())
+            .map(|f| f.to_ascii_lowercase())
+            .or_else(|| {
+                let ext = Path::new(location?).extension()?.to_string_lossy();
+                Some(ext.to_ascii_lowercase())
+            })
+            .unwrap_or_else(|| "parquet".into());
+        let path = match location {
+            Some(l) => l.to_string(),
+            None => {
+                let root = self
+                    .target
+                    .fields
+                    .get("external_root")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(".");
+                format!("{}/{name}.{format}", root.trim_end_matches('/'))
+            }
+        };
+        let path = path.strip_prefix("./").unwrap_or(&path).to_string();
+        (path, format == "csv")
+    }
+
+    /// Why a query's materialization cannot be built, if it cannot.
+    pub fn materialization_error(&self, name: &str) -> Option<String> {
+        let m = &self.models[name];
+        let mat = match self.materialization(name) {
+            Ok(x) => x,
+            Err(e) => return Some(e),
+        };
+        let script = !m.script.is_empty();
+        match mat {
+            Materialized::View | Materialized::Ephemeral if script && self.is_inlined(name) => {
+                Some(format!(
+                    "a script cannot be materialized as `{}`",
+                    mat.as_str()
+                ))
+            }
+            Materialized::Incremental if script => {
+                Some("a script cannot be materialized as `incremental`".into())
+            }
+            Materialized::External => {
+                let fmt = m.config.get("format").and_then(|v| v.as_str());
+                if let Some(f) = fmt.filter(|f| {
+                    !f.eq_ignore_ascii_case("csv") && !f.eq_ignore_ascii_case("parquet")
+                }) {
+                    return Some(format!(
+                        "external format `{f}` is not supported (csv, parquet)"
+                    ));
+                }
+                for key in ["partition_by", "glue_register", "plugin"] {
+                    if m.config.contains_key(key) {
+                        return Some(format!("external models with `{key}` are not supported"));
+                    }
+                }
+                match m.config.get("delimiter").and_then(|v| v.as_str()) {
+                    Some(d) if d != "," => {
+                        Some("external CSV with a delimiter other than `,` is not supported".into())
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     /// Whether other queries read this query's output, which is then written
     /// as Parquet (fast to read back) rather than CSV.
     pub fn is_upstream(&self, name: &str) -> bool {
         self.models.values().any(|m| m.deps.contains(name))
-    }
-
-    /// The file a query's output is written to, relative to the target
-    /// output directory.
-    pub fn output_file(&self, name: &str) -> String {
-        if self.models.get(name).is_some_and(|m| m.test.is_some()) {
-            // A test's failing rows.
-            format!("tests/{name}.csv")
-        } else if self.is_upstream(name) {
-            format!("{name}.parquet")
-        } else {
-            format!("{name}.csv")
-        }
     }
 
     /// Returns the queries to process in dependency order: the selected queries

@@ -15,6 +15,7 @@ models:
   shop:
     +materialized: table
     staging:
+      +materialized: view
       +tags: ["staging"]
     marts:
       +tags: "marts"

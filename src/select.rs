@@ -313,6 +313,10 @@ mod tests {
                 vec![]
             },
             bin: None,
+            bin_incremental: None,
+            materialized: "table".into(),
+            inlined: false,
+            format: None,
             output: None,
             writes: vec![],
             columns: vec![],

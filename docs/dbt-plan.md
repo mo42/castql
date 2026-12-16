@@ -100,8 +100,14 @@ table names (`FROM orders`) keep working next to `ref()`.
    test` and `castql build` (failing tests skip what is downstream),
    `run_results.json`. Still open: `store_failures` into a database,
    unit tests (dbt 1.8), source freshness.
-5. Materializations: view/ephemeral inlining, incremental, external, and
-   writing to a DuckDB file target.
+5. Done: views and ephemeral models inlined into their readers (a view
+   nobody reads is written), incremental models (two programs;
+   `delete+insert`, `append`, `merge`; `--full-refresh`), `external`
+   (`location`, `format` csv/parquet), and publishing results to the
+   profile's DuckDB file. The dbt conformance suite runs both tools twice,
+   with new data before the second run. Still open: `on_schema_change`
+   other than `ignore`, `microbatch`, `merge` with update-column lists,
+   publishing inlined views as DuckDB views, external `partition_by`.
 6. Runtime parameters: secrets from the environment, schema checks.
 7. Later: packages (`dbt_utils`, `adapter.dispatch`), snapshots, a
    dbt-compatible `manifest.json`, `run_query` at compile time.

@@ -38,6 +38,9 @@ pub fn is_template(src: &str) -> bool {
 pub enum Mode {
     Parse,
     Compile,
+    /// Compile, for an incremental model's run on top of its previous
+    /// output: `is_incremental()` is true.
+    Incremental,
 }
 
 /// A macro block of a macro file.
@@ -1096,7 +1099,8 @@ impl Renderer {
                 }
             },
         );
-        let execute = mode == Mode::Compile;
+        let execute = mode != Mode::Parse;
+        let incremental = mode == Mode::Incremental;
         let run_query = Value::from_function(move |_: Rest<Value>| -> Result<Value, Error> {
             if execute {
                 Err(op_error(
@@ -1114,6 +1118,7 @@ impl Renderer {
             this => Value::from_object(Relation::named(name)),
             adapter => Value::from_object(Adapter { mode, columns }),
             execute => execute,
+            is_incremental => Value::from_function(move || incremental),
             run_query => run_query.clone(),
             statement => run_query,
             run_started_at => self.run_started_at.clone(),

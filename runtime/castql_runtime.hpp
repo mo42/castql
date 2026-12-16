@@ -3913,6 +3913,11 @@ const std::string& local_file(const std::string& f, const char* compression = "a
 // as a temporary Parquet file (removed when the program ends); DuckDB's
 // library is loaded when needed (CASTQL_LIBDUCKDB names it).
 const std::string& duckdb_export(const char* db, const char* sql);
+// Runs SQL statements on the DuckDB database file `db` (opened for writing;
+// created if missing), with DuckDB's library, in one transaction, after
+// dropping the tables or views `drops` (schema, name) if they exist.
+void duckdb_execute(const char* db, const std::vector<std::pair<std::string, std::string>>& drops,
+                    const std::string& sql);
 // The raw (percent-decoded) value of Hive partition `key` (a `key=value`
 // directory) in `path`; nullopt if absent or __HIVE_DEFAULT_PARTITION__.
 std::optional<std::string> hive_raw(std::string_view path, std::string_view key);

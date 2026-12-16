@@ -1,0 +1,10 @@
+payment_id,order_id,method,amount_cents
+1,100,card,1999
+2,101,card,550
+3,102,paypal,3000
+4,104,card,12500
+5,104,voucher,1000
+6,105,card,999
+7,106,paypal,4250
+8,107,card,800
+9,109,paypal,1250

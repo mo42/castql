@@ -26,6 +26,12 @@ pub struct Catalog<'a> {
     pub seeds: &'a BTreeMap<String, PathBuf>,
     /// Directory (relative to the root) where query outputs are materialized.
     pub out_dir: &'a str,
+    /// Queries whose output is not `out_dir/<name>.parquet` (external
+    /// locations; an incremental model's previous output): path and format.
+    pub model_files: &'a BTreeMap<String, (String, Format)>,
+    /// Queries inlined into their readers (views and ephemeral models):
+    /// bound in place, as if a subquery.
+    pub inline: &'a BTreeMap<String, Box<sqlparser::ast::Query>>,
     /// Databases the query attaches (`ATTACH … AS name`).
     pub attach: &'a [crate::source::Attach],
     /// Tables that scripts write (see dml.rs), by `project::table_key`.
@@ -87,6 +93,7 @@ impl<'a> Binder<'a> {
             sources: vec![],
             ctes: vec![],
             cte_scope: vec![],
+            inlining: vec![],
             schema_cache: HashMap::new(),
             fetched: HashMap::new(),
             lambda_params: vec![],
@@ -153,6 +160,8 @@ struct Binder<'a> {
     sources: Vec<Source>,
     ctes: Vec<(Plan, Vec<String>)>,
     cte_scope: Vec<Vec<(String, usize)>>,
+    /// The inlined models being bound (see `Catalog::inline`).
+    inlining: Vec<String>,
     schema_cache: HashMap<(PathBuf, Format, CsvOpts, String), Schema>,
     /// Remote files downloaded for schema inference.
     fetched: HashMap<String, PathBuf>,
@@ -2381,10 +2390,40 @@ impl<'a> Binder<'a> {
                     let t = t.clone();
                     return Ok(self.scan_table(&t, alias));
                 }
+                // A view or ephemeral model: its query, bound on its own (the
+                // reader's CTEs and outer columns are not visible in it).
+                if let Some((k, q)) = lookup(self.cat.inline, &n) {
+                    if self.inlining.iter().any(|x| x == k) {
+                        return Err(format!("`{k}` reads itself"));
+                    }
+                    self.inlining.push(k.clone());
+                    let ctes = std::mem::take(&mut self.cte_scope);
+                    let outer = std::mem::take(&mut self.outer);
+                    let free = std::mem::take(&mut self.free);
+                    let rel = self.query(&q.clone());
+                    self.cte_scope = ctes;
+                    self.outer = outer;
+                    self.free = free;
+                    self.inlining.pop();
+                    let rel = rel.map_err(|e| format!("in `{k}` (inlined): {e}"))?;
+                    let out = rel.plan.output();
+                    let entry = Entry {
+                        alias,
+                        cols: rel.names.into_iter().zip(out).collect(),
+                        hidden: BTreeSet::new(),
+                    };
+                    return Ok((rel.plan, entry));
+                }
                 // A query read by another query is materialized as Parquet.
                 if let Some((k, schema)) = lookup(self.cat.models, &n) {
-                    let path = format!("{}/{}.parquet", self.cat.out_dir, k);
-                    return Ok(self.scan(path, Format::Parquet, schema.clone(), alias));
+                    let (path, format) = match self.cat.model_files.get(k) {
+                        Some((p, f)) => (p.clone(), *f),
+                        None => (
+                            format!("{}/{}.parquet", self.cat.out_dir, k),
+                            Format::Parquet,
+                        ),
+                    };
+                    return Ok(self.scan(path, format, schema.clone(), alias));
                 }
                 if let Some((_, p)) = lookup(self.cat.seeds, &n) {
                     let p = p.to_string_lossy().replace('\\', "/");

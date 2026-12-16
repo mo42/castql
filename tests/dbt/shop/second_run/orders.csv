@@ -1,0 +1,11 @@
+order_id,customer_id,ordered_at,status,quantity
+100,1,2024-01-03,completed,2
+101,1,2024-01-05,completed,1
+102,2,2024-01-05,returned,3
+103,3,2024-01-07,completed,0
+104,3,2024-01-09,completed,5
+105,4,2024-02-01,placed,1
+106,2,2024-02-03,completed,4
+107,9,2024-02-04,completed,2
+108,1,2024-02-04,placed,1
+109,5,2024-02-06,completed,2

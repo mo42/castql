@@ -14,13 +14,21 @@ pub struct Options {
     pub jobs: usize,
     /// The command, for run_results.json (`run`, `test`, `build`).
     pub which: String,
+    /// Rebuild incremental models from scratch (`--full-refresh`).
+    pub full_refresh: bool,
+    /// Do not copy results into the target's DuckDB database.
+    pub no_publish: bool,
 }
 
 enum Outcome {
     Ok {
         rows: u64,
         ms: u128,
+        /// An incremental model's run on top of its previous output.
+        incremental: bool,
     },
+    /// A view or ephemeral model: inlined into its readers.
+    Inlined,
     /// A test: its failures and how they were judged.
     Test {
         failures: f64,
@@ -118,11 +126,18 @@ fn run_deps(m: &Manifest, order: &[String]) -> BTreeMap<String, Vec<String>> {
 fn check_upstream(root: &Path, m: &Manifest, order: &[String]) -> Result<(), String> {
     let chosen: BTreeSet<&str> = order.iter().map(|s| s.as_str()).collect();
     for name in order {
-        for d in &m.nodes[name].deps {
-            if chosen.contains(d.as_str()) {
+        // What it reads, through the inlined queries it reads.
+        let mut todo: Vec<&String> = m.nodes[name].deps.iter().collect();
+        let mut seen = BTreeSet::new();
+        while let Some(d) = todo.pop() {
+            if chosen.contains(d.as_str()) || !seen.insert(d) {
                 continue;
             }
             let up = &m.nodes[d];
+            if up.inlined {
+                todo.extend(&up.deps);
+                continue;
+            }
             if let Some(f) = up
                 .output
                 .iter()
@@ -183,6 +198,8 @@ pub fn run(root: &Path, m: &Manifest, order: &[String], opts: &Options) -> Resul
     let mut done = 0usize;
     let mut bad: HashSet<String> = HashSet::new();
     let mut results: Vec<RunResult> = vec![];
+    // The models whose results are copied into the target database.
+    let mut publish: Vec<String> = vec![];
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     for wave in graph::waves(&order, &in_order) {
         let jobs = opts.jobs.max(1);
@@ -202,13 +219,16 @@ pub fn run(root: &Path, m: &Manifest, order: &[String], opts: &Options) -> Resul
                             .iter()
                             .find(|d| bad.contains(**d))
                             .map(|d| d.to_string());
+                        let full_refresh = opts.full_refresh;
                         s.spawn(move || {
                             let outcome = if let Some(e) = &node.error {
                                 Outcome::Failed(e.clone())
                             } else if let Some(d) = node.skipped.clone().or(failed_dep) {
                                 Outcome::Skipped(d)
+                            } else if node.inlined {
+                                Outcome::Inlined
                             } else {
-                                execute(node, root, threads)
+                                execute(node, root, threads, full_refresh)
                             };
                             (name.clone(), outcome)
                         })
@@ -227,11 +247,25 @@ pub fn run(root: &Path, m: &Manifest, order: &[String], opts: &Options) -> Resul
                     failures: None,
                 };
                 match outcome {
-                    Outcome::Ok { rows, ms } => {
+                    Outcome::Ok {
+                        rows,
+                        ms,
+                        incremental,
+                    } => {
                         *counts.entry("OK").or_default() += 1;
-                        println!("{prefix} OK    {name:<28} {rows:>10} rows  {ms:>6} ms");
+                        let how = if incremental { " (incremental)" } else { "" };
+                        if m.nodes[&name].kind == NodeKind::Model {
+                            publish.push(name.clone());
+                        }
+                        println!("{prefix} OK    {name:<28} {rows:>10} rows  {ms:>6} ms{how}");
                         result.seconds = ms as f64 / 1000.0;
                         result.message = format!("OK {rows}");
+                    }
+                    Outcome::Inlined => {
+                        *counts.entry("OK").or_default() += 1;
+                        let what = &m.nodes[&name].materialized;
+                        println!("{prefix} OK    {name:<28} inlined ({what})");
+                        result.message = format!("inlined ({what})");
                     }
                     Outcome::Test {
                         failures,
@@ -298,6 +332,13 @@ pub fn run(root: &Path, m: &Manifest, order: &[String], opts: &Options) -> Resul
         started.elapsed().as_secs_f64(),
         &opts.which,
     )?;
+    if let Some(p) = m
+        .publish
+        .as_ref()
+        .filter(|_| !opts.no_publish && !publish.is_empty())
+    {
+        publish_results(root, m, p, &publish)?;
+    }
     let failed = n("ERROR") + n("SKIP") + n("FAIL");
     if failed > 0 {
         Err(format!(
@@ -307,6 +348,85 @@ pub fn run(root: &Path, m: &Manifest, order: &[String], opts: &Options) -> Resul
     } else {
         Ok(())
     }
+}
+
+/// Copies the results of `names` into the target's DuckDB database, as
+/// dbt-duckdb leaves them there: tables, and views over external files.
+fn publish_results(
+    root: &Path,
+    m: &Manifest,
+    p: &crate::manifest::Publish,
+    names: &[String],
+) -> Result<(), String> {
+    let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let lit = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let schema = q(&p.schema);
+    let mut drops = String::new();
+    let mut sql = format!("CREATE SCHEMA IF NOT EXISTS {schema};\n");
+    for name in names {
+        let node = &m.nodes[name];
+        let Some(out) = &node.output else { continue };
+        let external = node.materialized == "external";
+        // A view over an external file names it as the model does.
+        let file = if external {
+            out.clone()
+        } else {
+            root.join(out).to_string_lossy().into_owned()
+        };
+        let read = if node.format.as_deref() == Some("parquet") {
+            format!("read_parquet({})", lit(&file))
+        } else {
+            let cols: Vec<String> = node
+                .columns
+                .iter()
+                .map(|c| format!("{}: {}", lit(&c.name), lit(&c.ty)))
+                .collect();
+            format!(
+                "read_csv({}, header = true, auto_detect = false, columns = {{{}}})",
+                lit(&file),
+                cols.join(", ")
+            )
+        };
+        let target = format!("{schema}.{}", q(name));
+        let kind = if external { "VIEW" } else { "TABLE" };
+        drops += &format!("#drop\t{}\t{name}\n", p.schema);
+        sql += &format!("CREATE {kind} {target} AS SELECT * FROM {read};\n");
+    }
+    let sql = drops + &sql;
+    let start = Instant::now();
+    let mut child = Command::new(root.join(&p.bin))
+        .arg(&p.database)
+        .current_dir(root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run {}: {e}", p.bin))?;
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(sql.as_bytes())
+            .map_err(|e| format!("{}: {e}", p.bin))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("{}: {e}", p.bin))?;
+    if !out.status.success() {
+        return Err(format!(
+            "publishing to {} failed (--no-publish skips it): {}",
+            p.database,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    println!(
+        "Published {} model{} to {} ({} ms)",
+        names.len(),
+        if names.len() == 1 { "" } else { "s" },
+        p.database,
+        start.elapsed().as_millis()
+    );
+    Ok(())
 }
 
 /// Writes target/run_results.json, in dbt's format.
@@ -359,8 +479,17 @@ fn write_run_results(
 /// writes it to a temporary file next to its output, renamed into place on
 /// success; it prints the number of rows written (or, for a script, the
 /// rows its last statement affected).
-fn execute(node: &Node, root: &Path, threads: Option<usize>) -> Outcome {
-    let Some(bin) = &node.bin else {
+fn execute(node: &Node, root: &Path, threads: Option<usize>, full_refresh: bool) -> Outcome {
+    let dst = node.output.as_ref().map(|o| root.join(o));
+    // An incremental model builds on its previous output, if it has one.
+    let incremental =
+        !full_refresh && node.bin_incremental.is_some() && dst.as_ref().is_some_and(|d| d.exists());
+    let bin = if incremental {
+        &node.bin_incremental
+    } else {
+        &node.bin
+    };
+    let Some(bin) = bin else {
         return Outcome::Failed("not compiled".into());
     };
     let bin = root.join(bin);
@@ -370,10 +499,16 @@ fn execute(node: &Node, root: &Path, threads: Option<usize>) -> Outcome {
     if let Some(t) = threads {
         cmd.env("CASTQL_THREADS", t.to_string());
     }
-    let dst = node.output.as_ref().map(|o| root.join(o));
+    // The program writes Parquet when its output path ends in
+    // `.parquet.tmp`.
     let tmp = dst.as_ref().map(|dst| {
         let name = dst.file_name().unwrap().to_string_lossy();
-        dst.with_file_name(format!(".{name}.tmp"))
+        let format = node.format.as_deref().unwrap_or("csv");
+        if name.to_ascii_lowercase().ends_with(&format!(".{format}")) {
+            dst.with_file_name(format!(".{name}.tmp"))
+        } else {
+            dst.with_file_name(format!(".{name}.{format}.tmp"))
+        }
     });
     if let Some(tmp) = &tmp {
         let dir = tmp.parent().unwrap();
@@ -407,7 +542,11 @@ fn execute(node: &Node, root: &Path, threads: Option<usize>) -> Outcome {
         .parse()
         .unwrap_or(0);
     let Some(test) = &node.test else {
-        return Outcome::Ok { rows, ms };
+        return Outcome::Ok {
+            rows,
+            ms,
+            incremental,
+        };
     };
     // A custom fail_calc: the program wrote the count.
     let failures = if test.counted {

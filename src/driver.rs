@@ -12,7 +12,7 @@
 
 use crate::compiler::{compile, Catalog};
 use crate::manifest::{Column, Manifest, Node, NodeKind};
-use crate::project::{Model, Project};
+use crate::project::{Materialized, Model, Project};
 use crate::types::Schema;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -298,6 +298,42 @@ pub struct Generated {
     pub cpp: String,
     pub schema: Schema,
     pub plan: String,
+    /// Inlined into its readers: no program of its own (`cpp` is empty).
+    pub inlined: bool,
+    /// The incremental program of this model (see `incremental_sql`).
+    pub incremental_of: Option<String>,
+}
+
+/// The program that publishes results to a DuckDB database (see
+/// exec.rs): it runs the SQL on its standard input on the database file
+/// named by its argument, after dropping the objects that leading
+/// `#drop\t<schema>\t<name>` lines name.
+pub const PUBLISH_BIN: &str = "__castql_publish";
+const PUBLISH_CPP: &str =
+    "#include \"castql_runtime.hpp\"\n#include <iostream>\n#include <iterator>\n\
+int main(int argc, char** argv) {\n\
+  castql::set_args(argc, argv);\n\
+  if (argc != 2) {\n\
+    std::fprintf(stderr, \"usage: %s DATABASE < SQL\\n\", argv[0]);\n\
+    return 2;\n\
+  }\n\
+  std::vector<std::pair<std::string, std::string>> drops;\n\
+  std::string line, sql;\n\
+  while (std::getline(std::cin, line)) {\n\
+    if (sql.empty() && line.rfind(\"#drop\\t\", 0) == 0) {\n\
+      size_t t = line.find('\\t', 6);\n\
+      drops.emplace_back(line.substr(6, t - 6), line.substr(t + 1));\n\
+    } else {\n\
+      sql += line + '\\n';\n\
+    }\n\
+  }\n\
+  castql::duckdb_execute(argv[1], drops, sql);\n\
+  return 0;\n\
+}\n";
+
+/// The name an incremental model's second program is built under.
+pub fn incremental_bin(name: &str) -> String {
+    format!("{name}.incremental")
 }
 
 /// Why a query could not be built or run.
@@ -321,13 +357,27 @@ pub fn generate(project: &Project, order: &[String]) -> Result<(Vec<Generated>, 
     let mut tables: BTreeMap<String, crate::binder::TableInfo> = BTreeMap::new();
     let mut out = vec![];
     let mut failures = Failures::new();
+    // Views and ephemeral models, bound in their readers; and the databases
+    // each query attaches, with those of the inlined queries it reads.
+    let mut inline: BTreeMap<String, Box<sqlparser::ast::Query>> = BTreeMap::new();
+    let mut attaches: BTreeMap<String, Vec<crate::source::Attach>> = BTreeMap::new();
+    // Outputs not at `OUT_DIR/<name>.parquet`.
+    let mut model_files: BTreeMap<String, (String, crate::source::Format)> = BTreeMap::new();
     for name in &full {
         let model = &project.models[name];
         if let Some(d) = model.deps.iter().find(|d| failures.contains_key(*d)) {
             failures.insert(name.clone(), Failure::Skipped(d.clone()));
             continue;
         }
-        let rerendered = match render(project, name, model, &schemas) {
+        if let Some(e) = project.materialization_error(name) {
+            failures.insert(
+                name.clone(),
+                Failure::Error(format!("{}: {e}", model.path.display())),
+            );
+            continue;
+        }
+        let mode = crate::jinja::Mode::Compile;
+        let rerendered = match render(project, name, model, &schemas, mode) {
             Ok(m) => m,
             Err(e) => {
                 failures.insert(
@@ -338,40 +388,257 @@ pub fn generate(project: &Project, order: &[String]) -> Result<(Vec<Generated>, 
             }
         };
         let model = rerendered.as_ref().unwrap_or(model);
+        let mut attach = model.attach.clone();
+        for d in model.deps.iter().filter(|d| inline.contains_key(*d)) {
+            for a in &attaches[d] {
+                if !attach
+                    .iter()
+                    .any(|b| b.alias.eq_ignore_ascii_case(&a.alias))
+                {
+                    attach.push(a.clone());
+                }
+            }
+        }
         let cat = Catalog {
             root: &project.root,
             models: &schemas,
             seeds: &project.seeds,
             out_dir: OUT_DIR,
-            attach: &model.attach,
+            model_files: &model_files,
+            inline: &inline,
+            attach: &attach,
             tables: &tables,
         };
-        match compile(name, model, &cat) {
-            Ok(compiled) => {
-                if model.query.is_some() {
-                    schemas.insert(name.clone(), compiled.schema.clone());
-                }
-                tables.extend(compiled.tables);
-                if order.contains(name) {
-                    out.push(Generated {
-                        name: name.clone(),
-                        sql: model.sql.clone(),
-                        has_query: model.query.is_some(),
-                        cpp: compiled.cpp,
-                        schema: compiled.schema,
-                        plan: compiled.plan,
-                    });
-                }
-            }
+        let result = compile(name, model, &cat);
+        let compiled = match result {
+            Ok(c) => c,
             Err(e) => {
                 failures.insert(
                     name.clone(),
                     Failure::Error(format!("{}: {e}", model.path.display())),
                 );
+                continue;
             }
+        };
+        if model.query.is_some() {
+            schemas.insert(name.clone(), compiled.schema.clone());
+        }
+        tables.extend(compiled.tables);
+        let inlined = project.is_inlined(name);
+        if inlined {
+            inline.insert(name.clone(), model.query.clone().unwrap());
+        } else if let Some((path, format)) = project.output(name) {
+            if path != format!("{OUT_DIR}/{name}.parquet") {
+                model_files.insert(name.clone(), (path, format));
+            }
+        }
+        // An incremental model's second program: the rows the model selects
+        // when `is_incremental()`, merged into its previous output.
+        let incremental = if project.materialization(name) == Ok(Materialized::Incremental) {
+            let cat = Catalog {
+                root: &project.root,
+                models: &schemas,
+                seeds: &project.seeds,
+                out_dir: OUT_DIR,
+                model_files: &model_files,
+                inline: &inline,
+                attach: &attach,
+                tables: &tables,
+            };
+            match incremental_program(project, name, &project.models[name], &schemas, &cat) {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    failures.insert(
+                        name.clone(),
+                        Failure::Error(format!("{} (incremental run): {e}", model.path.display())),
+                    );
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        attaches.insert(name.clone(), attach);
+        if order.contains(name) {
+            out.push(Generated {
+                name: name.clone(),
+                sql: model.sql.clone(),
+                has_query: model.query.is_some(),
+                cpp: if inlined { String::new() } else { compiled.cpp },
+                schema: compiled.schema,
+                plan: compiled.plan,
+                inlined,
+                incremental_of: None,
+            });
+            out.extend(incremental);
         }
     }
     Ok((out, failures))
+}
+
+/// The program of an incremental model's runs on top of its previous
+/// output (`{{ this }}`).
+fn incremental_program(
+    project: &Project,
+    name: &str,
+    model: &Model,
+    schemas: &BTreeMap<String, Schema>,
+    cat: &Catalog,
+) -> Result<Generated, String> {
+    let mode = crate::jinja::Mode::Incremental;
+    let rendered = render(project, name, model, schemas, mode)?;
+    let new = rendered.as_ref().unwrap_or(model);
+    let cols: Vec<String> = schemas[name].cols.iter().map(|c| c.name.clone()).collect();
+    let sql = incremental_sql(name, &new.sql, &cols, &model.config)?;
+    let mut parsed = crate::project::parse_model_attach(&sql).map_err(|e| format!("{e}\n{sql}"))?;
+    for a in &cat.attach.to_vec() {
+        if !parsed
+            .attach
+            .iter()
+            .any(|b| b.alias.eq_ignore_ascii_case(&a.alias))
+        {
+            parsed.attach.push(a.clone());
+        }
+    }
+    let attach = parsed.attach.clone();
+    let cat = Catalog {
+        attach: &attach,
+        ..*cat
+    };
+    let m = Model {
+        path: model.path.clone(),
+        query: parsed.query,
+        script: parsed.script,
+        attach: parsed.attach,
+        deps: model.deps.clone(),
+        template: None,
+        sql: sql.clone(),
+        config: model.config.clone(),
+        fqn: model.fqn.clone(),
+        sources: model.sources.clone(),
+        test: None,
+        parse_error: None,
+    };
+    let bin = incremental_bin(name);
+    let compiled = compile(&bin, &m, &cat)?;
+    let want: Vec<_> = schemas[name].cols.iter().map(|c| (&c.name, c.ty)).collect();
+    let got: Vec<_> = compiled
+        .schema
+        .cols
+        .iter()
+        .map(|c| (&c.name, c.ty))
+        .collect();
+    if want != got {
+        return Err(format!(
+            "its incremental run selects other columns or types than its full run ({}; {})",
+            describe_cols(&want),
+            describe_cols(&got)
+        ));
+    }
+    Ok(Generated {
+        name: bin,
+        sql,
+        has_query: true,
+        cpp: compiled.cpp,
+        schema: compiled.schema,
+        plan: compiled.plan,
+        inlined: false,
+        incremental_of: Some(name.to_string()),
+    })
+}
+
+fn describe_cols(cols: &[(&String, crate::types::Ty)]) -> String {
+    let parts: Vec<String> = cols
+        .iter()
+        .map(|(n, t)| format!("{n} {}", t.sql_name()))
+        .collect();
+    parts.join(", ")
+}
+
+/// The SQL of an incremental run, as dbt-duckdb's strategies write it: the
+/// previous output (`"<name>"`), less the rows the new ones replace, then
+/// the new rows (`new`, the model rendered with `is_incremental()`).
+fn incremental_sql(
+    name: &str,
+    new: &str,
+    cols: &[String],
+    config: &serde_json::Map<String, serde_json::Value>,
+) -> Result<String, String> {
+    use serde_json::Value;
+    let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let strategy = config
+        .get("incremental_strategy")
+        .and_then(|v| v.as_str())
+        .unwrap_or("delete+insert");
+    let keys: Vec<String> = match config.get("unique_key") {
+        None | Some(Value::Null) => vec![],
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(String::from)
+                    .ok_or("unique_key must be a column or a list")
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err("unique_key must be a column or a list of columns".into()),
+    };
+    let predicates: Vec<String> = match config.get("incremental_predicates") {
+        None | Some(Value::Null) => vec![],
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect(),
+        Some(_) => return Err("incremental_predicates must be a list of conditions".into()),
+    };
+    match strategy {
+        "append" | "delete+insert" => {}
+        "merge" => {
+            for k in [
+                "merge_update_columns",
+                "merge_exclude_columns",
+                "merge_clauses",
+            ] {
+                if config.contains_key(k) {
+                    return Err(format!("the merge strategy with `{k}` is not supported"));
+                }
+            }
+            if keys.is_empty() {
+                return Err("the merge strategy needs a unique_key".into());
+            }
+        }
+        other => {
+            return Err(format!(
+                "incremental strategy `{other}` is not supported (append, delete+insert, merge)"
+            ))
+        }
+    }
+    let list = cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
+    let new = new.trim_end().trim_end_matches(';');
+    let this = q(name);
+    let mut sql = format!(
+        "WITH \"__castql_new\" AS (\n{new}\n)\nSELECT {list} FROM {this} AS DBT_INCREMENTAL_TARGET"
+    );
+    if strategy != "append" && !keys.is_empty() {
+        let matched = if let [k] = keys.as_slice() {
+            format!("({k}) IN (SELECT ({k}) FROM \"__castql_new\")")
+        } else {
+            let on: Vec<String> = keys
+                .iter()
+                .map(|k| format!("DBT_INTERNAL_SOURCE.{k} = DBT_INCREMENTAL_TARGET.{k}"))
+                .collect();
+            format!(
+                "EXISTS (SELECT 1 FROM \"__castql_new\" AS DBT_INTERNAL_SOURCE WHERE {})",
+                on.join(" AND ")
+            )
+        };
+        let mut cond = vec![matched];
+        cond.extend(predicates.iter().map(|p| format!("({p})")));
+        sql += &format!("\nWHERE NOT coalesce({}, false)", cond.join(" AND "));
+    }
+    sql += &format!("\nUNION ALL\nSELECT {list} FROM \"__castql_new\"\n");
+    Ok(sql)
 }
 
 /// Renders a template query in compile mode, with the schemas of the
@@ -382,6 +649,7 @@ fn render(
     name: &str,
     model: &Model,
     schemas: &BTreeMap<String, Schema>,
+    mode: crate::jinja::Mode,
 ) -> Result<Option<Model>, String> {
     let Some(template) = &model.template else {
         return Ok(None);
@@ -403,7 +671,7 @@ fn render(
         &model.path.to_string_lossy(),
         template,
         name,
-        crate::jinja::Mode::Compile,
+        mode,
         columns,
         &model.config,
     )?;
@@ -483,9 +751,10 @@ pub fn build_with_schemas(
     order: &[String],
     opts: &Options,
 ) -> Result<(Vec<Built>, Failures, BTreeMap<String, GenInfo>), String> {
-    let (gens, mut failures) = generate(project, order)?;
+    let (mut gens, mut failures) = generate(project, order)?;
     let schemas: BTreeMap<String, GenInfo> = gens
         .iter()
+        .filter(|g| g.incremental_of.is_none())
         .map(|g| {
             let info = GenInfo {
                 schema: g.schema.clone(),
@@ -500,8 +769,25 @@ pub fn build_with_schemas(
     for d in [&build_dir, &bin_dir] {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
+    // Inlined queries have no program.
+    gens.retain(|g| !g.inlined);
     if gens.is_empty() {
         return Ok((vec![], failures, schemas));
+    }
+    if project.publish_database().is_some() {
+        gens.push(Generated {
+            name: PUBLISH_BIN.into(),
+            sql: String::new(),
+            has_query: false,
+            cpp: PUBLISH_CPP.into(),
+            schema: Schema {
+                cols: vec![],
+                order: vec![],
+            },
+            plan: String::new(),
+            inlined: false,
+            incremental_of: None,
+        });
     }
     let rt = prepare_runtime(project, opts)?;
     let mut flags = opts.compile_flags();
@@ -534,6 +820,7 @@ pub fn build_with_schemas(
                 let mut flags = flags.clone();
                 let mut src = format!("{stamp}{}", g.cpp);
                 let duck = g.cpp.contains("castql::duckdb_export(")
+                    || g.cpp.contains("castql::duckdb_execute(")
                     || g.cpp.contains("json_serialize_sql_f");
                 if duck && flags.iter().any(|f| f == "-static") {
                     flags.retain(|f| f != "-static");
@@ -550,7 +837,8 @@ pub fn build_with_schemas(
         match r.unwrap() {
             Ok(b) => built.push(b),
             Err(e) => {
-                failures.insert(g.name.clone(), Failure::Error(e));
+                let name = g.incremental_of.as_ref().unwrap_or(&g.name);
+                failures.insert(name.clone(), Failure::Error(e));
             }
         }
     }
@@ -646,18 +934,25 @@ pub fn compile_project(
         // A template parsed only when compiled: whether it has a result is
         // known from its compilation (if it compiled).
         let has_query = info.map_or(model.query.is_some(), |i| i.has_query);
-        let output = has_query.then(|| format!("{OUT_DIR}/{}", project.output_file(name)));
-        // The output in the other format, from before the query gained or
-        // lost its readers, is stale.
-        if let Some(out) = &output {
-            let dst = project.root.join(out);
-            for ext in ["csv", "parquet"] {
-                let other = dst.with_extension(ext);
-                if other != dst {
-                    let _ = std::fs::remove_file(other);
-                }
+        let output = project.output(name).filter(|_| has_query);
+        // A file in target/out from before the query changed format (gained
+        // or lost its readers, became inlined or external) is stale.
+        for ext in ["csv", "parquet"] {
+            let old = format!("{OUT_DIR}/{name}.{ext}");
+            if output.as_ref().is_none_or(|(o, _)| *o != old) {
+                let _ = std::fs::remove_file(project.root.join(old));
             }
         }
+        let materialized = project
+            .materialization(name)
+            .map_or("table", |m| m.as_str())
+            .to_string();
+        let inlined = project.is_inlined(name);
+        let format = output.as_ref().map(|(_, f)| match f {
+            crate::source::Format::Parquet => "parquet".to_string(),
+            _ => "csv".to_string(),
+        });
+        let output = output.map(|(o, _)| o);
         // The SQL compiled, as dbt writes it to target/compiled/.
         if let Some(GenInfo { sql, .. }) = info {
             let mut path = target_dir(project, "compiled");
@@ -706,6 +1001,13 @@ pub fn compile_project(
                 deps: model.deps.iter().cloned().collect(),
                 sources: model.sources.clone(),
                 bin: built.iter().find(|b| &b.name == name).map(|b| rel(&b.bin)),
+                bin_incremental: built
+                    .iter()
+                    .find(|b| b.name == incremental_bin(name))
+                    .map(|b| rel(&b.bin)),
+                materialized,
+                inlined,
+                format,
                 output,
                 writes: project
                     .tables
@@ -721,6 +1023,14 @@ pub fn compile_project(
             },
         );
     }
+    manifest.publish = project.publish_database().and_then(|database| {
+        let bin = built.iter().find(|b| b.name == PUBLISH_BIN)?;
+        Some(crate::manifest::Publish {
+            database,
+            schema: project.target.schema().to_string(),
+            bin: rel(&bin.bin),
+        })
+    });
     manifest.save(&project.root)?;
     Ok((manifest, built, failures))
 }

@@ -41,6 +41,9 @@ OPTIONS:
     -s, --select <SEL>      Select queries (repeatable; same as SELECTOR)
         --exclude <SEL>     Leave queries out (repeatable)
     -j, --jobs <N>          Parallel jobs (default: CPU count; also --threads)
+        -f, --full-refresh  Rebuild incremental models from scratch
+        --no-publish        Do not copy the results into the profile's DuckDB
+                            database (dbt-duckdb's `path`)
         --no-compile        Run target/castql_manifest.json as it is
         --vars <YAML>, -t/--target <NAME>, --profiles-dir <DIR>,
         --cxx <PATH>, --portable, --dynamic
@@ -57,6 +60,8 @@ struct Cli {
     exclude: Vec<String>,
     jobs: usize,
     compile: bool,
+    full_refresh: bool,
+    no_publish: bool,
     /// Options passed on to castqlc.
     compiler_args: Vec<String>,
 }
@@ -70,6 +75,8 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
         exclude: vec![],
         jobs: std::thread::available_parallelism().map_or(4, |n| n.get()),
         compile: true,
+        full_refresh: false,
+        no_publish: false,
         compiler_args: vec![],
     };
     while let Some(a) = args.next() {
@@ -88,6 +95,8 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                 cli.compiler_args.extend(["-j".to_string(), v]);
             }
             "--no-compile" => cli.compile = false,
+            "--full-refresh" | "-f" => cli.full_refresh = true,
+            "--no-publish" => cli.no_publish = true,
             "--cxx" | "--vars" | "-t" | "--target" | "--profiles-dir" => {
                 let v = value(&a)?;
                 cli.compiler_args.extend([a, v]);
@@ -208,6 +217,8 @@ fn run(cli: &Cli) -> Result<(), String> {
             &exec::Options {
                 jobs: cli.jobs,
                 which: which.to_string(),
+                full_refresh: cli.full_refresh,
+                no_publish: cli.no_publish,
             },
         ),
     }

@@ -6,6 +6,13 @@ Runs a dbt-duckdb project through `dbt build` and, unchanged, through
 the same rows, as DuckDB renders them as text, in any order) and every data
 test (the same tests, the same status and number of failures).
 
+Both run twice, so that incremental models are compared after a run on top
+of their previous output. Before the second run, the files of a project's
+second_run/ folder replace those of its data/ folder. Models that castql inlines (views read by other
+models, ephemeral models) have no output of their own: only what reads them
+is compared. castql's results are compared twice: as it writes them to
+files, and as it publishes them to the profile's DuckDB database.
+
     pip install dbt-duckdb
     python3 tests/dbt/run.py [--castql target/debug/castql] [-k PROJECT] [-v]
 
@@ -47,7 +54,7 @@ def libduckdb_env():
 
 def prepare(src, dst):
     """Copies a project and builds its data/ledger.duckdb."""
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("target", "logs", "*.duckdb"))
+    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("target", "logs", "*.duckdb", "second_run"))
     data = os.path.join(dst, "data")
     ledger = os.path.join(data, "ledger.duckdb")
     tables = [os.path.join(data, "refunds.csv")]
@@ -57,6 +64,12 @@ def prepare(src, dst):
             name = os.path.splitext(os.path.basename(t))[0]
             con.execute(f"CREATE TABLE {name} AS SELECT * FROM read_csv_auto('{t}')")
     con.close()
+
+
+def second_run(src, dst):
+    """Replaces data files with those of the project's second_run/ folder."""
+    for f in glob.glob(os.path.join(src, "second_run", "*")):
+        shutil.copy(f, os.path.join(dst, "data", os.path.basename(f)))
 
 
 def rows_as_text(con, sql):
@@ -75,16 +88,22 @@ def run_project(name, castql, verbose):
     env = dict(os.environ)
     env.pop("SHOP_DB_PATH", None)
     dbt = shutil.which("dbt") or os.path.join(os.path.dirname(sys.executable), "dbt")
-    r = subprocess.run([dbt, "build", "--project-dir", dbt_dir, "--profiles-dir", dbt_dir],
-                       capture_output=True, text=True, env=env, cwd=dbt_dir)
-    if r.returncode != 0:
-        sys.exit(f"{name}: dbt failed:\n{r.stdout[-3000:]}\n{r.stderr[-2000:]}")
-    r = subprocess.run([castql, "build", "--portable", "-p", cq_dir], capture_output=True, text=True,
-                       env={**env, **libduckdb_env()}, cwd=cq_dir)
-    if verbose:
-        print(r.stdout)
-    if r.returncode != 0:
-        sys.exit(f"{name}: castql failed:\n{r.stdout}\n{r.stderr}")
+    for i in range(2):
+        if i:
+            second_run(src, dbt_dir)
+        r = subprocess.run([dbt, "build", "--project-dir", dbt_dir, "--profiles-dir", dbt_dir],
+                           capture_output=True, text=True, env=env, cwd=dbt_dir)
+        if r.returncode != 0:
+            sys.exit(f"{name}: dbt failed:\n{r.stdout[-3000:]}\n{r.stderr[-2000:]}")
+    for i in range(2):
+        if i:
+            second_run(src, cq_dir)
+        r = subprocess.run([castql, "build", "--portable", "-p", cq_dir], capture_output=True, text=True,
+                           env={**env, **libduckdb_env()}, cwd=cq_dir)
+        if verbose:
+            print(r.stdout)
+        if r.returncode != 0:
+            sys.exit(f"{name}: castql failed:\n{r.stdout}\n{r.stderr}")
 
     dbt_manifest = json.load(open(os.path.join(dbt_dir, "target", "manifest.json")))
     dbt_models = {n["name"] for n in dbt_manifest["nodes"].values()
@@ -97,21 +116,34 @@ def run_project(name, castql, verbose):
         failures += 1
 
     dbt_con = duckdb.connect(os.path.join(dbt_dir, "target", "dev.duckdb"), read_only=True)
+    # dbt-duckdb's views over external files name them relative to the project.
+    cwd = os.getcwd()
+    os.chdir(dbt_dir)
     cq_con = duckdb.connect()
+    cq_db = duckdb.connect(os.path.join(cq_dir, "target", "dev.duckdb"), read_only=True)
     for model in sorted(dbt_models & cq_models):
         node = cq_manifest["nodes"][model]
+        if node.get("inlined"):
+            print(f"INLINED {name}.{model} ({node['materialized']})")
+            continue
         out = os.path.join(cq_dir, node["output"])
-        reader = (f"read_parquet('{out}')" if out.endswith(".parquet")
+        reader = (f"read_parquet('{out}')" if node["format"] == "parquet"
                   else f"read_csv('{out}', all_varchar=true, header=true)")
         want_cols, want = rows_as_text(dbt_con, f'SELECT * FROM main."{model}"')
         got_cols, got = rows_as_text(cq_con, f"SELECT * FROM {reader}")
-        if (want_cols, want) == (got_cols, got):
+        os.chdir(cq_dir)
+        db_cols, db = rows_as_text(cq_db, f'SELECT * FROM main."{model}"')
+        os.chdir(dbt_dir)
+        if (want_cols, want) == (got_cols, got) == (db_cols, db):
             print(f"PASS  {name}.{model}")
         else:
             failures += 1
             print(f"FAIL  {name}.{model}")
-            print(f"      dbt:    {want_cols} {want[:6]}")
-            print(f"      castql: {got_cols} {got[:6]}")
+            print(f"      dbt:         {want_cols} {want[:6]}")
+            print(f"      castql:      {got_cols} {got[:6]}")
+            print(f"      castql's db: {db_cols} {db[:6]}")
+
+    os.chdir(cwd)
 
     # Data tests: dbt's names, statuses and failure counts.
     dbt_names = {uid: n["name"] for uid, n in dbt_manifest["nodes"].items() if n["resource_type"] == "test"}

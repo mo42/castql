@@ -413,6 +413,7 @@ fn dbt_project_layout() {
         Command::new(env!("CARGO_BIN_EXE_castql"))
             .args(args)
             .arg("--portable")
+            .arg("--no-publish")
             .arg("--project-dir")
             .arg(&dir)
             .output()
@@ -500,4 +501,118 @@ fn data_tests_gate_build() {
         "{stdout}"
     );
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn materializations() {
+    let dir = std::env::temp_dir().join(format!("castql-mat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    let write = |p: &str, s: &str| std::fs::write(dir.join(p), s).unwrap();
+    // No profile: an in-memory database, nothing to publish.
+    write("dbt_project.yml", "name: m\n");
+    write("data/events.csv", "id,day,n\n1,1,10\n2,1,20\n3,2,5\n");
+    // A view (the default) and an ephemeral model, both read by others.
+    write("models/events.sql", "select * from 'data/events.csv'");
+    write(
+        "models/big.sql",
+        "{{ config(materialized='ephemeral') }} select * from {{ ref('events') }} where n >= 10",
+    );
+    write(
+        "models/daily.sql",
+        "{{ config(materialized='incremental', unique_key='day') }}\n\
+         select day, sum(n) as n, count(*) as events from {{ ref('events') }}\n\
+         {% if is_incremental() %} where day >= (select max(day) from {{ this }}) {% endif %}\n\
+         group by day",
+    );
+    write(
+        "models/log.sql",
+        "{{ config(materialized='incremental', incremental_strategy='append') }}\n\
+         select id, n from {{ ref('big') }}\n\
+         {% if is_incremental() %} where id > (select max(id) from {{ this }}) {% endif %}",
+    );
+    write(
+        "models/export.sql",
+        "{{ config(materialized='external', location='exports/big.csv') }} select id from {{ ref('big') }}",
+    );
+    write(
+        "models/top.sql",
+        "select max(id) as id from {{ ref('export') }}",
+    );
+    let castql = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_castql"))
+            .args(args)
+            .arg("--portable")
+            .arg("-p")
+            .arg(&dir)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout
+    };
+    let read = |p: &str| std::fs::read_to_string(dir.join(p)).unwrap();
+    let stdout = castql(&["run"]);
+    assert!(
+        stdout.contains("events                       inlined (view)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("big                          inlined (ephemeral)"),
+        "{stdout}"
+    );
+    assert!(!dir.join("target/out/events.parquet").exists());
+    assert!(!dir.join("target/out/events.csv").exists());
+    // External: its location, read by its readers.
+    assert_eq!(read("exports/big.csv"), "id\n1\n2\n");
+    assert_eq!(read("target/out/top.csv"), "id\n2\n");
+    // New events: day 2 is replaced, day 3 added; the log gets the new row.
+    write(
+        "data/events.csv",
+        "id,day,n\n1,1,10\n2,1,20\n3,2,5\n4,2,30\n5,3,40\n",
+    );
+    let stdout = castql(&["run"]);
+    assert!(stdout.contains("(incremental)"), "{stdout}");
+    let mut con = duck_rows(&dir, "target/out/daily.parquet");
+    con.sort();
+    assert_eq!(con, ["1,30,2", "2,35,2", "3,40,1"]);
+    let mut log = duck_rows(&dir, "target/out/log.parquet");
+    log.sort();
+    assert_eq!(log, ["1,10", "2,20", "4,30", "5,40"]);
+    // A full refresh rebuilds from scratch: the same rows here.
+    let stdout = castql(&["run", "--full-refresh", "-s", "daily"]);
+    assert!(!stdout.contains("(incremental)"), "{stdout}");
+    let mut con = duck_rows(&dir, "target/out/daily.parquet");
+    con.sort();
+    assert_eq!(con, ["1,30,2", "2,35,2", "3,40,1"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The rows of a Parquet file, as CSV lines: read back by a castql query.
+fn duck_rows(dir: &std::path::Path, parquet: &str) -> Vec<String> {
+    let q = dir.join("target/peek");
+    let _ = std::fs::remove_dir_all(&q);
+    std::fs::create_dir_all(q.join("queries")).unwrap();
+    std::fs::write(
+        q.join("queries/peek.sql"),
+        format!("select * from '{}'", dir.join(parquet).display()),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_castql"))
+        .args(["run", "--portable", "-p"])
+        .arg(&q)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = std::fs::read_to_string(q.join("target/out/peek.csv")).unwrap();
+    text.lines().skip(1).map(String::from).collect()
 }
