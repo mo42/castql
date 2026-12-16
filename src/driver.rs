@@ -5,7 +5,7 @@
 //!                       files, built once per compiler and flags
 //!   build/<query>.cpp   generated source (also the build cache key)
 //!   bin/<query>         the compiled, single-purpose executable
-//!   manifest.json       what was compiled, for the executor (see manifest.rs)
+//!   castql_manifest.json what was compiled, for the executor (see manifest.rs)
 //!
 //! The programs are run by the executor (exec.rs) and write
 //! `target/out/<query>.csv`, or `.parquet` for queries other queries read.
@@ -405,6 +405,7 @@ fn render(
         name,
         crate::jinja::Mode::Compile,
         columns,
+        &model.config,
     )?;
     // As in dbt, dependencies are what parsing found.
     for x in &r.capture.refs {
@@ -420,16 +421,28 @@ fn render(
     if r.sql == model.sql && model.parse_error.is_none() {
         return Ok(None);
     }
-    let p = crate::project::parse_model_attach(&r.sql)?;
+    let mut p = crate::project::parse_model_attach(&r.sql)?;
+    // The databases of its sources, attached when the project loaded.
+    for a in &model.attach {
+        if !p
+            .attach
+            .iter()
+            .any(|b| b.alias.eq_ignore_ascii_case(&a.alias))
+        {
+            p.attach.push(a.clone());
+        }
+    }
     Ok(Some(Model {
         path: model.path.clone(),
         query: p.query,
         script: p.script,
         attach: p.attach,
+        fqn: model.fqn.clone(),
+        sources: model.sources.clone(),
         deps: model.deps.clone(),
         template: model.template.clone(),
         sql: r.sql,
-        config: r.capture.config,
+        config: model.config.clone(),
         parse_error: None,
     }))
 }
@@ -611,7 +624,7 @@ fn compile_one(
     })
 }
 
-/// Compiles the whole project and writes `target/manifest.json`. Nodes that
+/// Compiles the whole project and writes `target/castql_manifest.json`. Nodes that
 /// fail to compile are recorded in the manifest with their error.
 pub fn compile_project(
     project: &Project,
@@ -646,7 +659,11 @@ pub fn compile_project(
         }
         // The SQL compiled, as dbt writes it to target/compiled/.
         if let Some(GenInfo { sql, .. }) = info {
-            let path = target_dir(project, "compiled").join(&model.path);
+            let mut path = target_dir(project, "compiled");
+            if project.is_dbt {
+                path.push(&project.name);
+            }
+            path.push(&model.path);
             let written = path
                 .parent()
                 .map_or(Ok(()), std::fs::create_dir_all)
@@ -675,7 +692,14 @@ pub fn compile_project(
             Node {
                 kind: NodeKind::Model,
                 path: model.path.to_string_lossy().into_owned(),
+                fqn: model.fqn.clone(),
+                tags: model
+                    .config
+                    .get("tags")
+                    .map(crate::dbt::tag_list)
+                    .unwrap_or_default(),
                 deps: model.deps.iter().cloned().collect(),
+                sources: model.sources.clone(),
                 bin: built.iter().find(|b| &b.name == name).map(|b| rel(&b.bin)),
                 output,
                 writes: project

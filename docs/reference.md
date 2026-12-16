@@ -38,7 +38,7 @@ castqlc explain -p examples/shop order_lines      # the optimized plan
 castqlc render -p examples/shop order_lines       # the SQL, its Jinja rendered
 castqlc clean -p examples/shop
 ```
-`castqlc` compiles the whole project and writes `target/manifest.json`: each
+`castqlc` compiles the whole project and writes `target/castql_manifest.json`: each
 query's program, its output file, its dependencies and its schema, or the
 error it failed with. `castql` runs the programs from the manifest. Before
 that, it calls `castqlc compile` when `castqlc` is installed (next to
@@ -46,9 +46,18 @@ that, it calls `castqlc compile` when `castqlc` is installed (next to
 passes the commands `compile`, `graph`, `emit`, `explain` and `clean` on to
 `castqlc`.
 
-Selection follows dbt. A query that is not selected does not run, and the
-queries reading it use its output from an earlier run. If that output is
-missing, `castql` stops before running anything.
+Selection follows dbt, including its syntax:
+- a query's name, a folder (`staging`, `shop.staging`) or a path
+  (`models/staging`), with `*` and `?` wildcards
+- the methods `tag:`, `path:`, `file:`, `fqn:`, `package:`,
+  `config.<key>:` and `source:x+` (the queries reading source `x` and
+  what is downstream of them)
+- the graph operators `+x`, `x+`, `2+x+1` and `@x`
+- unions (`a b`) and intersections (`a,b`), and `--exclude`
+
+A query that is not selected does not run, and the queries reading it use
+its output from an earlier run. If that output is missing, `castql` stops
+before running anything.
 ```text
 $ castql run -p examples/shop
 [1/6] OK    stg_orders                            8 rows       1 ms
@@ -113,6 +122,37 @@ QUERY` prints it. A `ref()` reached only during that second rendering
 must also appear where parsing sees it, for example as
 `-- depends_on: {{ ref('x') }}`. SQL that only looks like Jinja (such as
 `format('{{}}')`) goes in a `{% raw %}` block.
+
+## dbt projects
+A folder with a `dbt_project.yml` is a dbt project, and castql's goal is
+that projects written for dbt-duckdb run unchanged:
+- **`dbt_project.yml`**: castql reads `name`, `profile`, `model-paths`,
+  `seed-paths`, `macro-paths` and `vars` (global and scoped to the
+  project). It also reads the `models:` config tree: `+key` configs per
+  folder and per model, where deeper levels win, `tags` add up and `meta`
+  merges.
+- **YAML files next to the models**:
+  - `sources:` are read with dbt-duckdb's conventions. A source with an
+    `external_location` (in `meta:` or `config:`, formatted with `{name}`
+    and `{identifier}`) reads that file, or that table function, such as
+    `read_csv(...)`. Any other source is a table in the target's DuckDB
+    file, or in a database from its `attach:` list, read through libduckdb.
+  - `models:` entries give `config` and `tags`.
+- **`profiles.yml`** (from `--profiles-dir`, `$DBT_PROFILES_DIR`, the
+  project or `~/.dbt`): the profile's target, or `--target`, gives
+  `target` in templates and the databases of sources. Without a profile,
+  the target is an in-memory DuckDB database named `dev`.
+- **Rendering**: all YAML files are rendered with `env_var()` and `var()`
+  first, as in dbt.
+- **Models**: `enabled: false` leaves a model out. Every other
+  materialization still writes a file to `target/out/`.
+- **Output**: compiled SQL goes to `target/compiled/<project>/…`, as in
+  dbt. castql's manifest is `target/castql_manifest.json`, so it doesn't
+  collide with dbt's own `target/manifest.json`.
+
+```sh
+castql run --project-dir my_dbt_project --target dev -s "tag:daily+" --vars '{start: 2024-01-01}'
+```
 
 ## Scripts: tables as files
 A query file may also write tables, with
@@ -256,7 +296,9 @@ Compilation runs in stages, each in its own module:
    al., SIGMOD 2014, with a fixed split instead of morsels, to keep results
    deterministic).
 
-`src/jinja.rs` renders templates (with
+`src/dbt.rs` reads dbt projects (`dbt_project.yml`, profiles, YAML files,
+configs). `src/select.rs` implements dbt's selection syntax for the
+executor. `src/jinja.rs` renders templates (with
 [minijinja](https://github.com/mitsuhiko/minijinja)). `src/dml.rs` compiles scripts: each statement becomes a query that gives the
 table's new contents. `src/source.rs` resolves inputs (the place to add a
 new kind); `src/types.rs`, `src/parquet.rs`, `src/json.rs`, `src/xlsx.rs` and
@@ -274,7 +316,12 @@ takes about 0.2–1 s.
 cargo test                                   # unit tests, example projects
 pip install duckdb
 python3 tests/duckdb/run.py [-v] [-k name]   # conformance tests
+pip install dbt-duckdb                       # (dbt needs Python <= 3.13)
+python3 tests/dbt/run.py [-v] [-k project]   # dbt conformance tests
 ```
+The dbt conformance tests run each project in `tests/dbt/` through
+dbt-duckdb (`dbt build`) and, unchanged, through castql, and compare every
+model's columns and rows.
 The conformance tests run the queries in `tests/duckdb/corpus/*.sql`
 through `castql` and through DuckDB and compare the results; 1096 of 1097
 agree. `CASTQL_THREADS=4 CASTQL_MIN_PART_BYTES=1` splits even tiny files across

@@ -1,0 +1,20 @@
+name: shop
+version: "1.0.0"
+profile: shop
+
+model-paths: ["models"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+
+vars:
+  min_quantity: 1
+  shop:
+    currency: EUR
+
+models:
+  shop:
+    +materialized: table
+    staging:
+      +tags: ["staging"]
+    marts:
+      +tags: "marts"

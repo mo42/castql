@@ -1,0 +1,11 @@
+shop:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: "{{ env_var('SHOP_DB_PATH', 'target/dev.duckdb') }}"
+      threads: 4
+      attach:
+        - path: data/ledger.duckdb
+          alias: ledger_db
+          read_only: true

@@ -21,7 +21,7 @@ castql run -p examples/shop +top_customers  # one query and everything upstream
 castqlc emit -p examples/shop order_lines   # show the generated C++
 ```
 There are two programs. `castqlc` compiles a project into native programs
-and writes `target/manifest.json`. `castql` runs them from the manifest,
+and writes `target/castql_manifest.json`. `castql` runs them from the manifest,
 and calls `castqlc` first when it is installed. A compiled `target/`
 directory therefore also runs on machines without a compiler
 (`castql run --no-compile`). Queries are selected with dbt's syntax.
@@ -35,7 +35,10 @@ FROM orders o JOIN customers c ON c.id = o.customer_id
 GROUP BY ALL
 ```
 Query files are Jinja templates, as in dbt: `{{ ref('orders') }}`, macros,
-`var()`, `config()`.
+`var()`, `config()`. A folder with a `dbt_project.yml` is read as a dbt
+project (sources, configs, profiles), with the goal that dbt-duckdb
+projects run unchanged; `tests/dbt/` compares castql's results with
+dbt-duckdb's.
 Results go to `target/out/`, and the programs in `target/bin/` also run on
 their own. A query file may also write tables with `CREATE TABLE`, `INSERT`,
 `UPDATE` and `DELETE`; a table is a file. See the

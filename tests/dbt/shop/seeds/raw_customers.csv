@@ -1,0 +1,6 @@
+id,first_name,last_name,email,country
+1,Alice,Smith,alice@example.com,DE
+2,Bob,Jones,bob@example.com,US
+3,Carol,White,carol@example.com,DE
+4,Dan,Brown,,FR
+5,Eve,Black,eve@example.com,

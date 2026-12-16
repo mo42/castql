@@ -1,0 +1,14 @@
+version: 2
+
+sources:
+  - name: raw
+    meta:
+      external_location: "data/{name}.csv"
+    tables:
+      - name: orders
+      - name: payments
+  - name: ledger
+    database: ledger_db
+    schema: main
+    tables:
+      - name: refunds

@@ -1,4 +1,4 @@
-//! `target/manifest.json`: what `castqlc` compiled, for `castql` to run.
+//! `target/castql_manifest.json`: what `castqlc` compiled, for `castql` to run.
 //!
 //! The manifest is the whole interface between the compiler and the
 //! executor. Paths in it are relative to the project root, which is the
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub const MANIFEST_PATH: &str = "target/manifest.json";
+pub const MANIFEST_PATH: &str = "target/castql_manifest.json";
 /// Bumped when the format changes incompatibly.
 pub const FORMAT_VERSION: u32 = 1;
 
@@ -39,8 +39,17 @@ pub struct Node {
     pub kind: NodeKind,
     /// The source file.
     pub path: String,
+    /// dbt's fully qualified name: `[project, folders…, name]`.
+    #[serde(default)]
+    pub fqn: Vec<String>,
+    /// Its tags (from `config`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     /// The nodes this node reads.
     pub deps: Vec<String>,
+    /// The sources it reads, as `source.table`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
     /// The program; absent when the node did not compile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bin: Option<String>,

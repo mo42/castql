@@ -227,7 +227,7 @@ impl Macros {
                     start: line,
                 });
                 line += b.text.matches('\n').count();
-                m.prelude.push_str(&b.text);
+                m.prelude.push_str(&mutable_literals(&b.text));
                 m.names.push(b.name);
             }
         }
@@ -275,6 +275,30 @@ pub struct Capture {
     pub refs: Vec<String>,
     /// The values given to `config()`.
     pub config: Map<String, Json>,
+    /// The `source()` tables used, as (source, table).
+    pub sources: Vec<(String, String)>,
+    /// The databases (aliases) the sources used are in.
+    pub databases: Vec<String>,
+}
+
+/// What a renderer knows about the project.
+pub struct Settings {
+    pub project_name: String,
+    /// Values for `var()`.
+    pub vars: Map<String, Json>,
+    pub target: crate::dbt::Target,
+    pub sources: BTreeMap<(String, String), crate::dbt::SourceTable>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            project_name: "castql".into(),
+            vars: Map::new(),
+            target: crate::dbt::Target::default_target(),
+            sources: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -285,20 +309,34 @@ pub struct Rendered {
 
 /// A relation, as `ref()` and `this` give it: renders as the quoted name
 /// the binder resolves.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Relation {
     name: String,
+    /// How it appears in SQL.
+    sql: String,
+    schema: String,
+    database: String,
 }
 
 impl Relation {
+    /// A query or seed, found by its name.
+    fn named(name: &str) -> Relation {
+        Relation {
+            name: name.to_string(),
+            sql: format!("\"{}\"", name.replace('"', "\"\"")),
+            schema: "main".into(),
+            database: "memory".into(),
+        }
+    }
+
     fn quoted(&self) -> String {
-        format!("\"{}\"", self.name.replace('"', "\"\""))
+        self.sql.clone()
     }
 }
 
 impl fmt::Display for Relation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.quoted())
+        f.write_str(&self.sql)
     }
 }
 
@@ -310,8 +348,8 @@ impl Object for Relation {
     fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
         Some(match key.as_str()? {
             "name" | "identifier" | "table" => Value::from(self.name.clone()),
-            "schema" => Value::from("main"),
-            "database" => Value::from("memory"),
+            "schema" => Value::from(self.schema.clone()),
+            "database" => Value::from(self.database.clone()),
             "type" => Value::from("table"),
             _ => return None,
         })
@@ -326,9 +364,7 @@ impl Object for Relation {
         match method {
             "render" => Ok(Value::from(self.quoted())),
             // Qualifying parts are ignored: relations are found by name.
-            "include" | "quote" | "incorporate" => Ok(Value::from_object(Relation {
-                name: self.name.clone(),
-            })),
+            "include" | "quote" | "incorporate" => Ok(Value::from_object((**self).clone())),
             _ => Err(Error::from(ErrorKind::UnknownMethod)),
         }
     }
@@ -340,7 +376,7 @@ impl Object for Relation {
 
 /// `config`: called to set values, `config.get()` to read them.
 #[derive(Debug)]
-struct Config(Arc<Mutex<Capture>>);
+struct Config(Arc<Mutex<Capture>>, Map<String, Json>);
 
 fn kwargs_json(kwargs: &Kwargs) -> Result<Map<String, Json>, Error> {
     let mut out = Map::new();
@@ -372,6 +408,7 @@ impl Object for Config {
             "get" | "require" => {
                 let (key, default): (String, Option<Value>) = minijinja::value::from_args(args)?;
                 let found = self.0.lock().unwrap().config.get(&key).cloned();
+                let found = found.or_else(|| self.1.get(&key).cloned());
                 match found {
                     Some(v) => Ok(jv(&v)),
                     None if method == "require" => Err(Error::new(
@@ -440,6 +477,269 @@ impl Object for Adapter {
                 ErrorKind::UnknownMethod,
                 format!("adapter.{method} is not supported"),
             )),
+        }
+    }
+}
+
+/// The function `mutable_literals` wraps list and dict literals in.
+const MUT_FN: &str = "__castql_mut";
+
+/// dbt templates change lists and dicts (`{% do cols.append(c) %}`), which
+/// minijinja's values do not allow. Lists and dicts assigned with
+/// `{% set x = [...] %}` or `{% set x = {...} %}` are therefore made
+/// mutable objects (see `MutList`, `MutMap`). The line numbers stay the
+/// same.
+fn mutable_literals(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while let Some(off) = src[i..].find("{%") {
+        let start = i + off;
+        let Some(end_off) = src[start..].find("%}") else {
+            break;
+        };
+        let end = start + end_off; // at `%}`
+        out.push_str(&src[i..start]);
+        let tag = &src[start..end];
+        let body_start =
+            start + 2 + tag[2..].len() - tag[2..].trim_start_matches(['-', '+']).trim_start().len();
+        let body = &src[body_start..end];
+        let mut done = false;
+        if let Some(rest) = body.strip_prefix("set ") {
+            if let Some(eq) = rest.find('=') {
+                let lhs = &rest[..eq];
+                let rhs = rest[eq + 1..].trim_start();
+                let simple = !lhs.trim().is_empty()
+                    && lhs
+                        .trim()
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || c == '_' || c == '.');
+                if simple
+                    && !rest[eq + 1..].starts_with('=')
+                    && (rhs.starts_with('[') || rhs.starts_with('{'))
+                {
+                    // Keep a trailing `-` (whitespace control) outside.
+                    let expr_end = body.trim_end().trim_end_matches('-').trim_end().len();
+                    let rhs_start = body.len() - rhs.len();
+                    out.push_str(&src[start..body_start + rhs_start]);
+                    out.push_str(MUT_FN);
+                    out.push('(');
+                    out.push_str(&body[rhs_start..expr_end]);
+                    out.push(')');
+                    out.push_str(&body[expr_end..]);
+                    out.push_str("%}");
+                    done = true;
+                }
+            }
+        }
+        if !done {
+            out.push_str(&src[start..end + 2]);
+        }
+        i = end + 2;
+    }
+    out.push_str(&src[i..]);
+    out
+}
+
+fn make_mutable(v: Value) -> Value {
+    match v.kind() {
+        minijinja::value::ValueKind::Seq => Value::from_object(MutList(Mutex::new(
+            v.try_iter().map(|i| i.collect()).unwrap_or_default(),
+        ))),
+        minijinja::value::ValueKind::Map => {
+            let pairs = v
+                .try_iter()
+                .map(|keys| {
+                    keys.map(|k| {
+                        let val = v.get_item(&k).unwrap_or_default();
+                        (k, val)
+                    })
+                    .collect()
+                })
+                .unwrap_or_default();
+            Value::from_object(MutMap(Mutex::new(pairs)))
+        }
+        _ => v,
+    }
+}
+
+/// A list that `append` and friends change.
+#[derive(Debug)]
+struct MutList(Mutex<Vec<Value>>);
+
+impl Object for MutList {
+    fn repr(self: &Arc<Self>) -> ObjectRepr {
+        ObjectRepr::Seq
+    }
+
+    fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+        let items = self.0.lock().unwrap();
+        let i = key.as_i64()?;
+        let i = if i < 0 { items.len() as i64 + i } else { i };
+        items.get(usize::try_from(i).ok()?).cloned()
+    }
+
+    fn enumerate(self: &Arc<Self>) -> Enumerator {
+        Enumerator::Values(self.0.lock().unwrap().clone())
+    }
+
+    fn enumerator_len(self: &Arc<Self>) -> Option<usize> {
+        Some(self.0.lock().unwrap().len())
+    }
+
+    fn call_method(
+        self: &Arc<Self>,
+        _: &mut State<'_, '_>,
+        method: &str,
+        args: &[Value],
+    ) -> Result<Value, Error> {
+        let mut items = self.0.lock().unwrap();
+        match method {
+            "append" => {
+                let (v,): (Value,) = minijinja::value::from_args(args)?;
+                items.push(v);
+            }
+            "extend" => {
+                let (v,): (Value,) = minijinja::value::from_args(args)?;
+                items.extend(v.try_iter()?);
+            }
+            "insert" => {
+                let (i, v): (usize, Value) = minijinja::value::from_args(args)?;
+                let i = i.min(items.len());
+                items.insert(i, v);
+            }
+            "pop" => {
+                let (i,): (Option<i64>,) = minijinja::value::from_args(args)?;
+                let n = items.len() as i64;
+                let i = i.map_or(n - 1, |i| if i < 0 { n + i } else { i });
+                if i < 0 || i >= n {
+                    return Err(op_error("pop index out of range"));
+                }
+                return Ok(items.remove(i as usize));
+            }
+            "remove" => {
+                let (v,): (Value,) = minijinja::value::from_args(args)?;
+                match items.iter().position(|x| x == &v) {
+                    Some(p) => {
+                        items.remove(p);
+                    }
+                    None => return Err(op_error("list.remove(x): x not in list")),
+                }
+            }
+            "index" => {
+                let (v,): (Value,) = minijinja::value::from_args(args)?;
+                return items
+                    .iter()
+                    .position(|x| x == &v)
+                    .map(Value::from)
+                    .ok_or_else(|| op_error("list.index(x): x not in list"));
+            }
+            "count" => {
+                let (v,): (Value,) = minijinja::value::from_args(args)?;
+                return Ok(Value::from(items.iter().filter(|x| *x == &v).count()));
+            }
+            "reverse" => items.reverse(),
+            "clear" => items.clear(),
+            "copy" => return Ok(Value::from(items.clone())),
+            _ => return Err(Error::from(ErrorKind::UnknownMethod)),
+        }
+        Ok(Value::from(()))
+    }
+}
+
+/// A dict that `update` and friends change (in insertion order).
+#[derive(Debug)]
+struct MutMap(Mutex<Vec<(Value, Value)>>);
+
+impl Object for MutMap {
+    fn repr(self: &Arc<Self>) -> ObjectRepr {
+        ObjectRepr::Map
+    }
+
+    fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+        let items = self.0.lock().unwrap();
+        items.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    fn enumerate(self: &Arc<Self>) -> Enumerator {
+        Enumerator::Values(
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, _)| k.clone())
+                .collect(),
+        )
+    }
+
+    fn enumerator_len(self: &Arc<Self>) -> Option<usize> {
+        Some(self.0.lock().unwrap().len())
+    }
+
+    fn call_method(
+        self: &Arc<Self>,
+        _: &mut State<'_, '_>,
+        method: &str,
+        args: &[Value],
+    ) -> Result<Value, Error> {
+        let mut items = self.0.lock().unwrap();
+        let set = |items: &mut Vec<(Value, Value)>, k: Value, v: Value| match items
+            .iter_mut()
+            .find(|(x, _)| x == &k)
+        {
+            Some(slot) => slot.1 = v,
+            None => items.push((k, v)),
+        };
+        match method {
+            "update" => {
+                let (other,): (Value,) = minijinja::value::from_args(args)?;
+                for k in other.try_iter()? {
+                    let v = other.get_item(&k)?;
+                    set(&mut items, k, v);
+                }
+                Ok(Value::from(()))
+            }
+            "get" => {
+                let (k, d): (Value, Option<Value>) = minijinja::value::from_args(args)?;
+                Ok(items
+                    .iter()
+                    .find(|(x, _)| x == &k)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or(d.unwrap_or(Value::from(()))))
+            }
+            "setdefault" => {
+                let (k, d): (Value, Option<Value>) = minijinja::value::from_args(args)?;
+                if let Some((_, v)) = items.iter().find(|(x, _)| x == &k) {
+                    return Ok(v.clone());
+                }
+                let d = d.unwrap_or(Value::from(()));
+                items.push((k, d.clone()));
+                Ok(d)
+            }
+            "pop" => {
+                let (k, d): (Value, Option<Value>) = minijinja::value::from_args(args)?;
+                match items.iter().position(|(x, _)| x == &k) {
+                    Some(p) => Ok(items.remove(p).1),
+                    None => d.ok_or_else(|| op_error(format!("dict.pop: no key {k}"))),
+                }
+            }
+            "keys" => Ok(Value::from(
+                items.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+            )),
+            "values" => Ok(Value::from(
+                items.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>(),
+            )),
+            "items" => Ok(Value::from(
+                items
+                    .iter()
+                    .map(|(k, v)| Value::from(vec![k.clone(), v.clone()]))
+                    .collect::<Vec<_>>(),
+            )),
+            "clear" => {
+                items.clear();
+                Ok(Value::from(()))
+            }
+            "copy" => Ok(Value::from_iter(items.iter().cloned())),
+            _ => Err(Error::from(ErrorKind::UnknownMethod)),
         }
     }
 }
@@ -519,12 +819,21 @@ pub struct Renderer {
     env: Environment<'static>,
     macros: Macros,
     vars: Map<String, Json>,
+    project_name: String,
+    target: crate::dbt::Target,
+    sources: Arc<BTreeMap<(String, String), crate::dbt::SourceTable>>,
     run_started_at: String,
     invocation_id: String,
 }
 
 impl Renderer {
-    pub fn new(macros: Macros, vars: Map<String, Json>) -> Renderer {
+    pub fn new(macros: Macros, settings: Settings) -> Renderer {
+        let Settings {
+            project_name,
+            vars,
+            target,
+            sources,
+        } = settings;
         let mut env = Environment::new();
         env.set_syntax(
             minijinja::syntax::SyntaxConfig::builder()
@@ -558,6 +867,7 @@ impl Renderer {
             let j: Json = serde_json::from_str(&s).map_err(|e| op_error(e.to_string()))?;
             Ok(jv(j))
         });
+        env.add_function(MUT_FN, make_mutable);
         env.add_function("set", |v: Value| -> Result<Value, Error> {
             let mut seen = vec![];
             for x in v.try_iter()? {
@@ -622,18 +932,8 @@ impl Renderer {
             jv(serde_json::json!({"FULL_REFRESH": false, "WHICH": "run"})),
         );
         env.add_global("dbt_version", "1.9.0");
-        env.add_global(
-            "target",
-            jv(serde_json::json!({
-                "name": "dev",
-                "target_name": "dev",
-                "profile_name": "castql",
-                "type": "duckdb",
-                "schema": "main",
-                "database": "memory",
-                "threads": std::thread::available_parallelism().map_or(1, |n| n.get()),
-            })),
-        );
+        env.add_global("target", jv(&target.fields));
+        env.add_global("project_name", project_name.clone());
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
@@ -641,6 +941,9 @@ impl Renderer {
             env,
             macros,
             vars,
+            project_name,
+            target,
+            sources: Arc::new(sources),
             run_started_at: utc_timestamp(now.as_secs()),
             invocation_id: format!("{:016x}{:08x}", now.as_nanos() as u64, std::process::id()),
         }
@@ -656,8 +959,33 @@ impl Renderer {
         name: &str,
         mode: Mode,
         columns: BTreeMap<String, Vec<(String, String)>>,
+        base_config: &Map<String, Json>,
     ) -> Result<Rendered, String> {
         let capture = Arc::new(Mutex::new(Capture::default()));
+        let used = capture.clone();
+        let sources = self.sources.clone();
+        let target = self.target.clone();
+        let source_fn = Value::from_function(move |s: String, t: String| -> Result<Value, Error> {
+            let Some(table) = sources.get(&(s.clone(), t.clone())) else {
+                return Err(op_error(format!(
+                        "source('{s}', '{t}') is not declared (in the `sources:` of a YAML file next to the models)"
+                    )));
+            };
+            let (sql, db) = table.relation(&target);
+            let mut c = used.lock().unwrap();
+            c.sources.push((s, t));
+            if let Some(db) = &db {
+                if !c.databases.contains(db) {
+                    c.databases.push(db.clone());
+                }
+            }
+            Ok(Value::from_object(Relation {
+                name: table.identifier.clone(),
+                sql,
+                schema: table.schema.clone(),
+                database: db.unwrap_or_else(|| target.database().to_string()),
+            }))
+        });
         let refs = capture.clone();
         let ref_fn = Value::from_function(
             move |a: String, b: Option<String>, kwargs: Kwargs| -> Result<Value, Error> {
@@ -666,7 +994,7 @@ impl Renderer {
                 let _: Option<Value> = kwargs.get("v")?;
                 let name = b.unwrap_or(a);
                 refs.lock().unwrap().refs.push(name.clone());
-                Ok(Value::from_object(Relation { name }))
+                Ok(Value::from_object(Relation::named(&name)))
             },
         );
         let vars = self.vars.clone();
@@ -692,12 +1020,10 @@ impl Renderer {
         });
         let ctx = minijinja::context! {
             ref => ref_fn,
-            source => Value::from_function(|s: String, t: String| -> Result<Value, Error> {
-                Err(op_error(format!("source('{s}', '{t}'): sources are not supported yet")))
-            }),
-            config => Value::from_object(Config(capture.clone())),
+            source => source_fn,
+            config => Value::from_object(Config(capture.clone(), base_config.clone())),
             var => var_fn,
-            this => Value::from_object(Relation { name: name.to_string() }),
+            this => Value::from_object(Relation::named(name)),
             adapter => Value::from_object(Adapter { mode, columns }),
             execute => execute,
             run_query => run_query.clone(),
@@ -707,13 +1033,13 @@ impl Renderer {
             model => jv(serde_json::json!({
                 "name": name,
                 "alias": name,
-                "unique_id": format!("model.castql.{name}"),
+                "unique_id": format!("model.{}.{name}", self.project_name),
                 "resource_type": "model",
                 "path": path,
                 "original_file_path": path,
             })),
         };
-        let full = format!("{}{src}", self.macros.prelude);
+        let full = format!("{}{}", self.macros.prelude, mutable_literals(src));
         let result = self
             .env
             .template_from_named_str(path, &full)
@@ -742,6 +1068,52 @@ impl Renderer {
             None => msg,
         }
     }
+}
+
+/// Renders a YAML file of the project (`dbt_project.yml`, `profiles.yml`,
+/// property files) with what dbt offers there: `env_var()`, `var()`,
+/// `target` (for property files) and `doc()` (descriptions are ignored).
+pub fn render_config(
+    text: &str,
+    vars: &Map<String, Json>,
+    target: Option<&crate::dbt::Target>,
+) -> Result<String, String> {
+    if !is_template(text) {
+        return Ok(text.to_string());
+    }
+    let mut env = Environment::new();
+    env.set_syntax(
+        minijinja::syntax::SyntaxConfig::builder()
+            .keep_trailing_newline(true)
+            .build()
+            .expect("default syntax"),
+    );
+    env.add_function("env_var", |name: String, default: Option<String>| {
+        std::env::var(&name).or_else(|_| {
+            default.ok_or_else(|| op_error(format!("Env var required but not provided: '{name}'")))
+        })
+    });
+    let vars = vars.clone();
+    env.add_function(
+        "var",
+        move |key: String, default: Option<Value>| -> Result<Value, Error> {
+            match vars.get(&key) {
+                Some(v) => Ok(jv(v)),
+                None => default
+                    .ok_or_else(|| op_error(format!("Required var '{key}' not found in config"))),
+            }
+        },
+    );
+    env.add_function("doc", |_: Rest<Value>| String::new());
+    if let Some(t) = target {
+        env.add_global("target", jv(&t.fields));
+    }
+    env.render_str(text, ())
+        .map_err(|e| match (e.line(), e.detail()) {
+            (Some(l), Some(d)) => format!("line {l}: {d}"),
+            (Some(l), None) => format!("line {l}: {}", e.kind()),
+            _ => e.to_string(),
+        })
 }
 
 /// `YYYY-MM-DDTHH:MM:SS+00:00` for seconds since the epoch.
@@ -776,11 +1148,22 @@ mod tests {
             .map(|(f, t)| (f.to_string(), t.to_string()))
             .collect();
         let Json::Object(vars) = vars else { panic!() };
-        Renderer::new(Macros::from_sources(&sources).unwrap(), vars)
+        let settings = Settings {
+            vars,
+            ..Settings::default()
+        };
+        Renderer::new(Macros::from_sources(&sources).unwrap(), settings)
     }
 
     fn render(r: &Renderer, src: &str) -> Result<Rendered, String> {
-        r.render("models/m.sql", src, "m", Mode::Compile, BTreeMap::new())
+        r.render(
+            "models/m.sql",
+            src,
+            "m",
+            Mode::Compile,
+            BTreeMap::new(),
+            &Map::new(),
+        )
     }
 
     #[test]
@@ -845,11 +1228,35 @@ mod tests {
             vec![("a".to_string(), "INTEGER".to_string())],
         )]);
         let p = r
-            .render("m.sql", src, "m", Mode::Parse, BTreeMap::new())
+            .render("m.sql", src, "m", Mode::Parse, BTreeMap::new(), &Map::new())
             .unwrap();
         assert_eq!(p.sql, "SELECT False");
-        let c = r.render("m.sql", src, "m", Mode::Compile, cols).unwrap();
+        let c = r
+            .render("m.sql", src, "m", Mode::Compile, cols, &Map::new())
+            .unwrap();
         assert_eq!(c.sql, "SELECT a True");
+    }
+
+    #[test]
+    fn lists_and_dicts_change() {
+        let r = renderer(
+            &[(
+                "macros/m.sql",
+                "{% macro cols(xs) -%}\n{%- set out = [] -%}\n{%- for x in xs %}{% do out.append(x | upper) %}{% endfor -%}\n{{ return(out) }}\n{%- endmacro %}",
+            )],
+            serde_json::json!({}),
+        );
+        let out = render(
+            &r,
+            "{%- set d = {'a': 1} -%}{% do d.update({'b': 2}) %}{% set l = cols(['x', 'y']) %}\
+             {{ l | join(',') }} {{ l | length }} {{ d.b }} {{ d.keys() | list }} {{ 'Y' in l }}",
+        )
+        .unwrap();
+        assert_eq!(out.sql, "X,Y 2 2 ['a', 'b'] True");
+        assert_eq!(
+            mutable_literals("{%- set x = [1] -%}{% set y = z %}{% set a == [1] %}"),
+            "{%- set x = __castql_mut([1]) -%}{% set y = z %}{% set a == [1] %}"
+        );
     }
 
     #[test]

@@ -23,7 +23,7 @@ enum Outcome {
 /// The selected nodes in execution order.
 pub fn plan(m: &Manifest, select: &[String], exclude: &[String]) -> Result<Vec<String>, String> {
     let deps = m.deps();
-    let chosen = graph::select(&deps, select, exclude)?;
+    let chosen = crate::select::select(m, select, exclude)?;
     Ok(graph::topo_sort(&deps)?
         .into_iter()
         .filter(|n| chosen.contains(n))

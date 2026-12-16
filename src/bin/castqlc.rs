@@ -1,5 +1,5 @@
 //! castqlc: compiles a project into native programs and writes
-//! `target/manifest.json`, which `castql` runs.
+//! `target/castql_manifest.json`, which `castql` runs.
 
 use castql::driver::{self, Options};
 use castql::project::{self, Project};
@@ -14,7 +14,7 @@ USAGE:
     castqlc <COMMAND> [OPTIONS] [QUERY...]
 
 COMMANDS:
-    compile  Compile every query (what changed) and write target/manifest.json,
+    compile  Compile every query (what changed) and write target/castql_manifest.json,
              which `castql run` executes
     graph    Show the dependency graph, execution order and output schemas
     explain  Print the optimized logical plan of one query
@@ -26,13 +26,17 @@ COMMANDS:
     render, explain and emit; their upstream dependencies are included.
 
 OPTIONS:
-    -p, --project <DIR>   Project root (default: current directory)
+    -p, --project <DIR>   Project root (default: current directory; also
+                          --project-dir)
+    -t, --target <NAME>   The profile's target (dbt projects)
+        --profiles-dir <DIR>
+                          Where profiles.yml is (dbt projects)
     -j, --jobs <N>        Parallel compile/run jobs (default: CPU count)
         --cxx <PATH>      C++ compiler (default: $CXX or c++)
         --portable        Do not optimize for the local CPU (-march=native)
         --dynamic         Link binaries dynamically (default: statically, when
                           the static C and C++ libraries are installed)
-        --vars <JSON>     Values for var(), as a JSON object
+        --vars <YAML>     Values for var(), as a YAML (or JSON) mapping
     -q, --quiet           compile: print nothing but errors that stop it
     -h, --help            Show this help
 
@@ -53,6 +57,8 @@ struct Cli {
     opts: Options,
     quiet: bool,
     vars: serde_json::Map<String, serde_json::Value>,
+    target: Option<String>,
+    profiles_dir: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Cli, String> {
@@ -62,6 +68,8 @@ fn parse_args() -> Result<Cli, String> {
     let mut models = vec![];
     let mut quiet = false;
     let mut vars = serde_json::Map::new();
+    let mut target = None;
+    let mut profiles_dir = None;
     let mut opts = Options {
         cxx: std::env::var("CXX").unwrap_or_else(|_| "c++".into()),
         native: true,
@@ -75,20 +83,18 @@ fn parse_args() -> Result<Cli, String> {
                 print!("{USAGE}");
                 process::exit(0);
             }
-            "-p" | "--project" => project = PathBuf::from(value(&a)?),
+            "-p" | "--project" | "--project-dir" => project = PathBuf::from(value(&a)?),
             "-j" | "--jobs" => {
                 opts.jobs = value(&a)?.parse().map_err(|_| "invalid --jobs value")?
             }
             "--cxx" => opts.cxx = value(&a)?,
             "-q" | "--quiet" => quiet = true,
-            "--vars" => match serde_json::from_str(&value(&a)?) {
+            "--vars" => match serde_norway::from_str(&value(&a)?) {
                 Ok(serde_json::Value::Object(m)) => vars = m,
-                _ => {
-                    return Err(
-                        "--vars needs a JSON object, such as '{\"day\": \"2024-01-01\"}'".into(),
-                    )
-                }
+                _ => return Err("--vars needs a YAML mapping, such as '{day: 2024-01-01}'".into()),
             },
+            "-t" | "--target" => target = Some(value(&a)?),
+            "--profiles-dir" => profiles_dir = Some(PathBuf::from(value(&a)?)),
             "--portable" => opts.native = false,
             "--static" => opts.static_link = true,
             "--dynamic" => opts.static_link = false,
@@ -118,6 +124,8 @@ fn parse_args() -> Result<Cli, String> {
         opts,
         quiet,
         vars,
+        target,
+        profiles_dir,
     })
 }
 
@@ -160,6 +168,8 @@ fn run(cli: &Cli) -> Result<i32, String> {
         &cli.project,
         project::LoadOptions {
             vars: cli.vars.clone(),
+            target: cli.target.clone(),
+            profiles_dir: cli.profiles_dir.clone(),
         },
     )?;
     if project.models.is_empty() {

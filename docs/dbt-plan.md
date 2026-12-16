@@ -83,16 +83,19 @@ table names (`FROM orders`) keep working next to `ref()`.
 1. Done: split into `castqlc` and `castql`, add the manifest, and switch
    selection to dbt's semantics.
 2. Done: Jinja with two-pass rendering, macros, `target/compiled/`.
-   Still open: `source()` (needs the YAML from phase 3), the columns of
-   seeds in `adapter.get_columns_in_relation`, `adapter.dispatch`,
-   `list.append` (minijinja values cannot be changed), and a
-   `run_started_at` that is a datetime object rather than a string.
-3. Loading dbt projects:
+   Still open: the columns of seeds in `adapter.get_columns_in_relation`,
+   `adapter.dispatch`, and a `run_started_at` that is a datetime object
+   rather than a string.
+3. Done: loading dbt projects:
    - `dbt_project.yml`, the YAML files, the config hierarchy, profiles and
      targets
    - the full selection syntax
    - a dbt-duckdb conformance suite (run a project through both, compare
      the outputs)
+   - mutable lists and dicts in templates (`{% do cols.append(c) %}`)
+   Still open: seed configs (`column_types`, `delimiter`), `alias` and
+   `schema` configs, other packages' scoped vars, YAML selectors
+   (`--selector`).
 4. Tests, `castql build`, `run_results.json`.
 5. Materializations: view/ephemeral inlining, incremental, external, and
    writing to a DuckDB file target.

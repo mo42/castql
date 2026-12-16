@@ -1,4 +1,4 @@
-//! castql: runs a compiled project from `target/manifest.json`, compiling it
+//! castql: runs a compiled project from `target/castql_manifest.json`, compiling it
 //! first with `castqlc` when that is installed.
 
 use castql::exec;
@@ -22,20 +22,26 @@ COMMANDS:
     compile, graph, render, explain, emit and clean are passed on to castqlc.
 
 SELECTORS (as in dbt; without any, every query is selected):
-    name         the query (or the path of its .sql file)
-    +name        the query and everything upstream of it
-    name+        the query and everything downstream of it
-    2+name+1     the same, to a depth
+    name         the query; a folder (staging, or shop.staging); a path
+                 (models/staging, models/x.sql); `*` and `?` match
+    tag:t  path:p  file:f  fqn:f  package:p  config.<key>:v  source:s+
+    +x  x+       x and everything upstream / downstream of it
+    2+x+1        the same, to a depth
+    @x           x, everything downstream, and everything upstream of that
+    a b          a or b (in one argument; or several -s)
+    a,b          a and b
     Queries that are not selected are not run: queries reading them use
     their output from an earlier run.
 
 OPTIONS:
-    -p, --project <DIR>     Project root (default: current directory)
+    -p, --project <DIR>     Project root (default: current directory; also
+                            --project-dir)
     -s, --select <SEL>      Select queries (repeatable; same as SELECTOR)
         --exclude <SEL>     Leave queries out (repeatable)
-    -j, --jobs <N>          Parallel jobs (default: CPU count)
-        --no-compile        Run target/manifest.json as it is
-        --vars <JSON>, --cxx <PATH>, --portable, --dynamic
+    -j, --jobs <N>          Parallel jobs (default: CPU count; also --threads)
+        --no-compile        Run target/castql_manifest.json as it is
+        --vars <YAML>, -t/--target <NAME>, --profiles-dir <DIR>,
+        --cxx <PATH>, --portable, --dynamic
                             Passed on to castqlc
     -h, --help              Show this help
 ";
@@ -71,16 +77,16 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                 print!("{USAGE}");
                 process::exit(0);
             }
-            "-p" | "--project" => cli.project = PathBuf::from(value(&a)?),
+            "-p" | "--project" | "--project-dir" => cli.project = PathBuf::from(value(&a)?),
             "-s" | "--select" | "-m" | "--models" => cli.select.push(value(&a)?),
             "--exclude" => cli.exclude.push(value(&a)?),
-            "-j" | "--jobs" => {
+            "-j" | "--jobs" | "--threads" => {
                 let v = value(&a)?;
                 cli.jobs = v.parse().map_err(|_| "invalid --jobs value")?;
-                cli.compiler_args.extend([a, v]);
+                cli.compiler_args.extend(["-j".to_string(), v]);
             }
             "--no-compile" => cli.compile = false,
-            "--cxx" | "--vars" => {
+            "--cxx" | "--vars" | "-t" | "--target" | "--profiles-dir" => {
                 let v = value(&a)?;
                 cli.compiler_args.extend([a, v]);
             }
@@ -151,7 +157,9 @@ fn compile(cli: &Cli, root: &Path) -> Result<(), String> {
         if root.join(castql::manifest::MANIFEST_PATH).is_file() {
             return Ok(());
         }
-        return Err("castqlc is not installed and the project has no target/manifest.json".into());
+        return Err(
+            "castqlc is not installed and the project has no target/castql_manifest.json".into(),
+        );
     };
     let status = Command::new(&castqlc)
         .args(["compile", "--quiet", "-p"])

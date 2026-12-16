@@ -46,6 +46,10 @@ pub struct Model {
     pub sql: String,
     /// The values given to `config()`.
     pub config: serde_json::Map<String, serde_json::Value>,
+    /// dbt's fully qualified name: `[project, folders…, name]`.
+    pub fqn: Vec<String>,
+    /// The `source()` tables it reads, as `source.table`.
+    pub sources: Vec<String>,
     /// A template whose parse-mode rendering is not valid SQL (it may need
     /// the schemas of other queries): its dependencies are its `ref()`s,
     /// and it is parsed when compiled.
@@ -55,12 +59,20 @@ pub struct Model {
 /// Settings for loading a project.
 #[derive(Default)]
 pub struct LoadOptions {
-    /// Values for `var()`.
+    /// Values for `var()` (from the command line).
     pub vars: serde_json::Map<String, serde_json::Value>,
+    /// The profile's target to use (dbt projects), instead of its default.
+    pub target: Option<String>,
+    /// Where profiles.yml is (dbt projects).
+    pub profiles_dir: Option<PathBuf>,
 }
 
 pub struct Project {
     pub root: PathBuf,
+    /// The project's name (dbt's `name`, else the root folder's).
+    pub name: String,
+    /// Whether it is a dbt project (has a dbt_project.yml).
+    pub is_dbt: bool,
     pub models: BTreeMap<String, Model>,
     /// Seed name -> path relative to the project root.
     pub seeds: BTreeMap<String, PathBuf>,
@@ -253,45 +265,114 @@ impl Project {
         let root = root
             .canonicalize()
             .map_err(|e| format!("{}: {}", root.display(), e))?;
-        let mut sql_files = vec![];
-        // `queries/` (or, in older projects, `models/`), else the root.
-        let dir = ["queries", "models"]
-            .iter()
-            .map(|d| root.join(d))
-            .find(|d| d.is_dir());
-        if let Some(dir) = dir {
-            list_files(&dir, "sql", true, &mut sql_files)?;
+        // A dbt project (dbt_project.yml), else castql's own layout.
+        let dbt = if root.join(crate::dbt::PROJECT_FILE).is_file() {
+            Some(crate::dbt::DbtProject::load(&root, &opts.vars)?)
         } else {
-            list_files(&root, "sql", false, &mut sql_files)?;
-        }
+            None
+        };
+        // Query files, with the folder whose subfolders make up their fqn.
+        let mut sql_files: Vec<(PathBuf, PathBuf)> = vec![];
+        let (seed_dirs, seeds_recursive, macro_dirs) = match &dbt {
+            Some(p) => {
+                for d in &p.model_paths {
+                    let dir = root.join(d);
+                    if dir.is_dir() {
+                        let mut files = vec![];
+                        list_files(&dir, "sql", true, &mut files)?;
+                        sql_files.extend(files.into_iter().map(|f| (f, dir.clone())));
+                    }
+                }
+                (p.seed_paths.clone(), true, p.macro_paths.clone())
+            }
+            None => {
+                // `queries/` (or, in older projects, `models/`), else the root.
+                let dir = ["queries", "models"]
+                    .iter()
+                    .map(|d| root.join(d))
+                    .find(|d| d.is_dir());
+                let mut files = vec![];
+                let base = dir.clone().unwrap_or_else(|| root.clone());
+                if let Some(dir) = dir {
+                    list_files(&dir, "sql", true, &mut files)?;
+                } else {
+                    list_files(&root, "sql", false, &mut files)?;
+                }
+                sql_files.extend(files.into_iter().map(|f| (f, base.clone())));
+                (
+                    vec![PathBuf::from("seeds")],
+                    false,
+                    vec![PathBuf::from("macros")],
+                )
+            }
+        };
         sql_files.sort();
 
         let mut seeds: BTreeMap<String, PathBuf> = BTreeMap::new();
-        let seeds_dir = root.join("seeds");
-        if seeds_dir.is_dir() {
-            let mut files = vec![];
-            for f in crate::source::Format::ALL {
-                for ext in f.extensions() {
-                    list_files(&seeds_dir, ext, false, &mut files)?;
+        let mut files = vec![];
+        for d in &seed_dirs {
+            let seeds_dir = root.join(d);
+            if seeds_dir.is_dir() {
+                for f in crate::source::Format::ALL {
+                    for ext in f.extensions() {
+                        list_files(&seeds_dir, ext, seeds_recursive, &mut files)?;
+                    }
                 }
-            }
-            files.sort();
-            for p in files {
-                let name = p.file_stem().unwrap().to_string_lossy().to_string();
-                let rel = p.strip_prefix(&root).unwrap().to_path_buf();
-                if let Some((_, other)) = lookup(&seeds, &name) {
-                    return Err(format!(
-                        "duplicate seed name `{name}`: {} and {}",
-                        other.display(),
-                        rel.display()
-                    ));
-                }
-                seeds.insert(name, rel);
             }
         }
+        files.sort();
+        for p in files {
+            let name = p.file_stem().unwrap().to_string_lossy().to_string();
+            let rel = p.strip_prefix(&root).unwrap().to_path_buf();
+            if let Some((_, other)) = lookup(&seeds, &name) {
+                return Err(format!(
+                    "duplicate seed name `{name}`: {} and {}",
+                    other.display(),
+                    rel.display()
+                ));
+            }
+            seeds.insert(name, rel);
+        }
 
-        let macros = crate::jinja::Macros::load(&root, &[PathBuf::from("macros")])?;
-        let renderer = crate::jinja::Renderer::new(macros, opts.vars);
+        let project_name = match &dbt {
+            Some(p) => p.name.clone(),
+            None => root
+                .file_name()
+                .map_or("castql".into(), |n| n.to_string_lossy().into_owned()),
+        };
+        let (target, props, vars) = match &dbt {
+            Some(p) => {
+                let target = crate::dbt::load_target(
+                    &root,
+                    p,
+                    opts.profiles_dir.as_deref(),
+                    opts.target.as_deref(),
+                    &opts.vars,
+                )?;
+                let props = crate::dbt::load_properties(&root, p, &target, &opts.vars)?;
+                (target, props, p.vars(&opts.vars))
+            }
+            None => (
+                crate::dbt::Target::default_target(),
+                crate::dbt::Properties::default(),
+                opts.vars.clone(),
+            ),
+        };
+        let databases = target.databases()?;
+        let macros = crate::jinja::Macros::load(&root, &macro_dirs)?;
+        let renderer = crate::jinja::Renderer::new(
+            macros,
+            crate::jinja::Settings {
+                project_name: project_name.clone(),
+                vars,
+                target,
+                sources: props.sources.clone(),
+            },
+        );
+        // Per query: its fqn and the configs from dbt_project.yml and the
+        // property files.
+        let mut fqns: BTreeMap<String, (Vec<String>, serde_json::Map<String, serde_json::Value>)> =
+            BTreeMap::new();
         let mut models = BTreeMap::new();
         let mut parsed: Vec<(String, PathBuf, Parsed)> = vec![];
         // Per query: its SQL, its template, what rendering found.
@@ -305,9 +386,24 @@ impl Project {
                 Option<String>,
             ),
         > = BTreeMap::new();
-        for path in sql_files {
+        for (path, base) in sql_files {
             let name = path.file_stem().unwrap().to_string_lossy().to_string();
             let rel = path.strip_prefix(&root).unwrap_or(&path).to_path_buf();
+            let mut fqn = vec![project_name.clone()];
+            if let Some(parent) = path.strip_prefix(&base).ok().and_then(|p| p.parent()) {
+                fqn.extend(parent.iter().map(|c| c.to_string_lossy().into_owned()));
+            }
+            fqn.push(name.clone());
+            let mut config = match &dbt {
+                Some(p) => crate::dbt::tree_config(&p.models, &fqn),
+                None => serde_json::Map::new(),
+            };
+            if let Some(c) = props.models.get(&name) {
+                crate::dbt::merge_config(&mut config, c);
+            }
+            if config.get("enabled") == Some(&serde_json::Value::Bool(false)) {
+                continue;
+            }
             if let Some((_, other, _)) = parsed
                 .iter()
                 .find(|(n, _, _)| n.eq_ignore_ascii_case(&name))
@@ -329,13 +425,18 @@ impl Project {
                         &name,
                         crate::jinja::Mode::Parse,
                         BTreeMap::new(),
+                        &config,
                     )
                     .map_err(|e| format!("{}: {e}", rel.display()))?;
                 (r.sql, Some(src), r.capture)
             } else {
                 (src, None, Default::default())
             };
-            let (m, parse_error) = match parse_model_attach(&sql) {
+            crate::dbt::merge_config(&mut config, &capture.config);
+            if config.get("enabled") == Some(&serde_json::Value::Bool(false)) {
+                continue;
+            }
+            let (mut m, parse_error) = match parse_model_attach(&sql) {
                 Ok(m) => (m, None),
                 Err(e) if template.is_some() => (
                     Parsed {
@@ -347,6 +448,21 @@ impl Project {
                 ),
                 Err(e) => return Err(format!("{}: {}", rel.display(), e)),
             };
+            // The databases of the sources it reads.
+            for db in &capture.databases {
+                if m.attach.iter().any(|a| a.alias.eq_ignore_ascii_case(db)) {
+                    continue;
+                }
+                let Some(a) = databases.iter().find(|a| a.alias.eq_ignore_ascii_case(db)) else {
+                    return Err(format!(
+                        "{}: a source is in database `{db}`, which the target does not have \
+                         (attach it in profiles.yml, or give the source an external_location)",
+                        rel.display()
+                    ));
+                };
+                m.attach.push(a.clone());
+            }
+            fqns.insert(name.clone(), (fqn, config));
             rendered.insert(name.clone(), (sql, template, capture, parse_error));
             parsed.push((name, rel, m));
         }
@@ -422,6 +538,7 @@ impl Project {
                 collect_stmt(s, &mut refs);
             }
             let (sql, template, capture, parse_error) = rendered.remove(&name).unwrap();
+            let (fqn, config) = fqns.remove(&name).unwrap();
             let mut deps = BTreeSet::new();
             // ref() names a query or a seed (as in dbt, also in a comment:
             // `-- depends_on: {{ ref('x') }}`).
@@ -460,13 +577,21 @@ impl Project {
                     deps,
                     template,
                     sql,
-                    config: capture.config,
+                    config,
+                    fqn,
+                    sources: capture
+                        .sources
+                        .iter()
+                        .map(|(s, t)| format!("{s}.{t}"))
+                        .collect(),
                     parse_error,
                 },
             );
         }
         Ok(Project {
             root,
+            name: project_name,
+            is_dbt: dbt.is_some(),
             models,
             seeds,
             tables,

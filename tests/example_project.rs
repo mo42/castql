@@ -371,3 +371,70 @@ fn jinja_templates() {
         "{err}"
     );
 }
+
+#[test]
+fn dbt_project_layout() {
+    let dir = std::env::temp_dir().join(format!("castql-dbt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for d in ["models/staging", "models/marts", "seeds", "data", "macros"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    let write = |p: &str, s: &str| std::fs::write(dir.join(p), s).unwrap();
+    write(
+        "dbt_project.yml",
+        "name: demo\nprofile: demo\nvars:\n  demo:\n    factor: 10\n\
+         models:\n  demo:\n    +materialized: table\n    marts:\n      +tags: [daily]\n",
+    );
+    write(
+        "profiles.yml",
+        "demo:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n      path: \"{{ env_var('NO_SUCH_VAR_XYZ', 'dev.duckdb') }}\"\n",
+    );
+    write("seeds/people.csv", "id,name\n1,ann\n2,bo\n");
+    write("data/events.csv", "id,person_id,n\n1,1,3\n2,1,4\n3,2,5\n");
+    write(
+        "models/staging/sources.yml",
+        "version: 2\nsources:\n  - name: raw\n    meta:\n      external_location: 'data/{name}.csv'\n    tables:\n      - name: events\n",
+    );
+    write(
+        "models/staging/stg_events.sql",
+        "select person_id, n * {{ var('factor') }} as n from {{ source('raw', 'events') }}",
+    );
+    write(
+        "models/marts/totals.sql",
+        "select p.name, sum(e.n) as total, '{{ target.name }}' as t\n\
+         from {{ ref('people') }} p join {{ ref('stg_events') }} e on e.person_id = p.id\n\
+         group by all order by p.name",
+    );
+    write(
+        "models/marts/off.sql",
+        "{{ config(enabled=false) }} select * from {{ ref('gone') }}",
+    );
+    let castql = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_castql"))
+            .args(args)
+            .arg("--portable")
+            .arg("--project-dir")
+            .arg(&dir)
+            .output()
+            .unwrap()
+    };
+    let out = castql(&["run", "-s", "+tag:daily"]);
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let csv = std::fs::read_to_string(dir.join("target/out/totals.csv")).unwrap();
+    assert_eq!(csv, "name,total,t\nann,70,dev\nbo,50,dev\n");
+    assert!(dir
+        .join("target/compiled/demo/models/marts/totals.sql")
+        .is_file());
+    let manifest = std::fs::read_to_string(dir.join("target/castql_manifest.json")).unwrap();
+    assert!(manifest.contains("\"daily\"") && !manifest.contains("\"off\""));
+    // Selecting the mart alone uses the staging model's earlier output.
+    let out = castql(&["run", "-s", "totals"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("[1/1] OK    totals"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
