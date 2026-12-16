@@ -21,7 +21,7 @@ use minijinja::value::{Enumerator, Kwargs, Object, ObjectRepr, Rest, Value};
 use minijinja::{Environment, Error, ErrorKind, State};
 use serde_json::{Map, Value as Json};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -169,6 +169,64 @@ fn extract_blocks(src: &str) -> Result<Vec<Block>, String> {
     Ok(blocks)
 }
 
+/// The file name builtin macros are reported in.
+const BUILTIN_FILE: &str = "<castql builtin macros>";
+
+/// dbt's generic tests, as dbt-core defines them.
+const BUILTIN_MACROS: &str = r#"{% test not_null(model, column_name) %}
+select {{ column_name }}
+from {{ model }}
+where {{ column_name }} is null
+{% endtest %}
+{% test unique(model, column_name) %}
+select
+    {{ column_name }} as unique_field,
+    count(*) as n_records
+from {{ model }}
+where {{ column_name }} is not null
+group by {{ column_name }}
+having count(*) > 1
+{% endtest %}
+{% test accepted_values(model, column_name, values, quote=True) %}
+with all_values as (
+    select
+        {{ column_name }} as value_field,
+        count(*) as n_records
+    from {{ model }}
+    group by {{ column_name }}
+)
+select *
+from all_values
+where value_field not in (
+    {% for value in values -%}
+        {% if quote -%}
+        '{{ value }}'
+        {%- else -%}
+        {{ value }}
+        {%- endif -%}
+        {%- if not loop.last -%},{%- endif %}
+    {%- endfor %}
+)
+{% endtest %}
+{% test relationships(model, column_name, to, field) %}
+with child as (
+    select {{ column_name }} as from_field
+    from {{ model }}
+    where {{ column_name }} is not null
+),
+parent as (
+    select {{ field }} as to_field
+    from {{ to }}
+)
+select
+    from_field
+from child
+left join parent
+    on child.from_field = parent.to_field
+where parent.to_field is null
+{% endtest %}
+"#;
+
 /// Where the lines of the prelude come from.
 struct Segment {
     file: String,
@@ -208,13 +266,24 @@ impl Macros {
         Macros::from_sources(&sources)
     }
 
-    /// Macros from (file name, text) pairs.
+    /// Macros from (file name, text) pairs, after the builtin ones (which
+    /// the project's macros may replace, as in dbt).
     pub fn from_sources(sources: &[(String, String)]) -> Result<Macros, String> {
         let mut m = Macros::default();
         let mut seen: BTreeMap<String, String> = BTreeMap::new();
         let mut line = 1;
+        let mut files = vec![];
+        let mut defined = BTreeSet::new();
         for (file, text) in sources {
-            for b in extract_blocks(text).map_err(|e| format!("{file}: {e}"))? {
+            let blocks = extract_blocks(text).map_err(|e| format!("{file}: {e}"))?;
+            defined.extend(blocks.iter().map(|b| b.name.clone()));
+            files.push((file.clone(), blocks));
+        }
+        let mut builtins = extract_blocks(BUILTIN_MACROS).expect("builtin macros");
+        builtins.retain(|b| !defined.contains(&b.name));
+        files.insert(0, (BUILTIN_FILE.to_string(), builtins));
+        for (file, blocks) in &files {
+            for b in blocks {
                 if let Some(other) = seen.insert(b.name.clone(), file.clone()) {
                     return Err(format!(
                         "two macros are named `{}`: in {other} and {file}",
@@ -228,7 +297,7 @@ impl Macros {
                 });
                 line += b.text.matches('\n').count();
                 m.prelude.push_str(&mutable_literals(&b.text));
-                m.names.push(b.name);
+                m.names.push(b.name.clone());
             }
         }
         // The template starts on a line of its own (shared only with the
@@ -868,6 +937,20 @@ impl Renderer {
             Ok(jv(j))
         });
         env.add_function(MUT_FN, make_mutable);
+        // A test's `where` config: the tested relation, filtered (dbt's
+        // get_where_subquery).
+        env.add_function(
+            "__castql_where",
+            |rel: Value, cond: Option<String>| -> Result<Value, Error> {
+                let Some(cond) = cond else { return Ok(rel) };
+                let mut r = match rel.downcast_object_ref::<Relation>() {
+                    Some(r) => r.clone(),
+                    None => return Err(op_error("a test's model must be a ref() or source()")),
+                };
+                r.sql = format!("(select * from {} where {cond}) dbt_subquery", r.sql);
+                Ok(Value::from_object(r))
+            },
+        );
         env.add_function("set", |v: Value| -> Result<Value, Error> {
             let mut seen = vec![];
             for x in v.try_iter()? {
@@ -944,9 +1027,14 @@ impl Renderer {
             project_name,
             target,
             sources: Arc::new(sources),
-            run_started_at: utc_timestamp(now.as_secs()),
+            run_started_at: crate::manifest::utc_timestamp(now.as_secs()),
             invocation_id: format!("{:016x}{:08x}", now.as_nanos() as u64, std::process::id()),
         }
+    }
+
+    /// Whether a macro of this name exists (builtin or the project's).
+    pub fn has_macro(&self, name: &str) -> bool {
+        self.macros.names.iter().any(|n| n == name)
     }
 
     /// Renders the query file `path` (as it appears in messages) of query
@@ -1116,28 +1204,6 @@ pub fn render_config(
         })
 }
 
-/// `YYYY-MM-DDTHH:MM:SS+00:00` for seconds since the epoch.
-fn utc_timestamp(secs: u64) -> String {
-    let days = (secs / 86400) as i64;
-    let rem = secs % 86400;
-    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
-    let z = days + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}+00:00",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1257,11 +1323,5 @@ mod tests {
             mutable_literals("{%- set x = [1] -%}{% set y = z %}{% set a == [1] %}"),
             "{%- set x = __castql_mut([1]) -%}{% set y = z %}{% set a == [1] %}"
         );
-    }
-
-    #[test]
-    fn timestamps() {
-        assert_eq!(utc_timestamp(0), "1970-01-01T00:00:00+00:00");
-        assert_eq!(utc_timestamp(1709251199), "2024-02-29T23:59:59+00:00");
     }
 }

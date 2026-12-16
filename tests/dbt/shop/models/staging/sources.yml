@@ -6,6 +6,10 @@ sources:
       external_location: "data/{name}.csv"
     tables:
       - name: orders
+        columns:
+          - name: order_id
+            tests:
+              - unique
       - name: payments
   - name: ledger
     database: ledger_db

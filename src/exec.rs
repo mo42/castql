@@ -4,30 +4,113 @@
 //! compiled `target/` directory runs where no compiler is installed.
 
 use crate::graph;
-use crate::manifest::{Manifest, Node};
-use std::collections::{BTreeSet, HashSet};
+use crate::manifest::{Manifest, Node, NodeKind, TestInfo};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
 pub struct Options {
     pub jobs: usize,
+    /// The command, for run_results.json (`run`, `test`, `build`).
+    pub which: String,
 }
 
 enum Outcome {
-    Ok { rows: u64, ms: u128 },
+    Ok {
+        rows: u64,
+        ms: u128,
+    },
+    /// A test: its failures and how they were judged.
+    Test {
+        failures: f64,
+        status: TestStatus,
+        ms: u128,
+    },
     Failed(String),
     Skipped(String),
 }
 
-/// The selected nodes in execution order.
-pub fn plan(m: &Manifest, select: &[String], exclude: &[String]) -> Result<Vec<String>, String> {
+#[derive(Clone, Copy, PartialEq)]
+enum TestStatus {
+    Pass,
+    Warn,
+    Fail,
+}
+
+/// The selected nodes of the given kinds, in execution order. As in dbt
+/// ("eager" indirect selection), the tests of selected models are selected
+/// too, unless excluded (or one of the nodes they test is).
+pub fn plan(
+    m: &Manifest,
+    select: &[String],
+    exclude: &[String],
+    kinds: &[NodeKind],
+) -> Result<Vec<String>, String> {
     let deps = m.deps();
-    let chosen = crate::select::select(m, select, exclude)?;
+    let mut chosen = crate::select::select(m, select, exclude)?;
+    if kinds.contains(&NodeKind::Test) && !select.is_empty() {
+        let excluded = crate::select::matching(m, exclude)?;
+        for (name, node) in &m.nodes {
+            if node.kind == NodeKind::Test
+                && !excluded.contains(name)
+                && node.deps.iter().any(|d| chosen.contains(d))
+                && !node.deps.iter().any(|d| excluded.contains(d))
+            {
+                chosen.insert(name.clone());
+            }
+        }
+    }
     Ok(graph::topo_sort(&deps)?
         .into_iter()
-        .filter(|n| chosen.contains(n))
+        .filter(|n| chosen.contains(n) && kinds.contains(&m.nodes[n].kind))
         .collect())
+}
+
+/// The dependencies to run `order` by: the manifest's, and (as in `dbt
+/// build`) a model also waits for the tests of the models it reads, when
+/// everything such a test reads is upstream of the model (so no cycle can
+/// form).
+fn run_deps(m: &Manifest, order: &[String]) -> BTreeMap<String, Vec<String>> {
+    let in_order: HashSet<&str> = order.iter().map(|s| s.as_str()).collect();
+    let mut deps: BTreeMap<String, Vec<String>> = order
+        .iter()
+        .map(|n| (n.clone(), m.nodes[n].deps.clone()))
+        .collect();
+    let mut ancestors: HashMap<String, BTreeSet<String>> = HashMap::new();
+    fn ancestors_of(
+        m: &Manifest,
+        n: &str,
+        memo: &mut HashMap<String, BTreeSet<String>>,
+    ) -> BTreeSet<String> {
+        if let Some(a) = memo.get(n) {
+            return a.clone();
+        }
+        let mut out = BTreeSet::new();
+        for d in m.nodes.get(n).map(|x| x.deps.as_slice()).unwrap_or(&[]) {
+            out.insert(d.clone());
+            out.extend(ancestors_of(m, d, memo));
+        }
+        memo.insert(n.to_string(), out.clone());
+        out
+    }
+    for t in order.iter().filter(|n| m.nodes[*n].kind == NodeKind::Test) {
+        let parents = &m.nodes[t].deps;
+        for c in order {
+            let node = &m.nodes[c];
+            if node.kind == NodeKind::Test
+                || parents.contains(c)
+                || !node.deps.iter().any(|d| parents.contains(d))
+            {
+                continue;
+            }
+            let up = ancestors_of(m, c, &mut ancestors);
+            if parents.iter().all(|p| up.contains(p)) && in_order.contains(t.as_str()) {
+                deps.get_mut(c).unwrap().push(t.clone());
+            }
+        }
+    }
+    deps
 }
 
 /// Checks that the nodes `order` reads but does not run have left their
@@ -56,17 +139,52 @@ fn check_upstream(root: &Path, m: &Manifest, order: &[String]) -> Result<(), Str
     Ok(())
 }
 
+/// How a test's failures are judged (as dbt: `error_if` for severity
+/// error, then `warn_if`).
+fn judge(t: &TestInfo, failures: f64) -> Result<TestStatus, String> {
+    if t.severity == "error" && TestInfo::meets(&t.error_if, failures)? {
+        Ok(TestStatus::Fail)
+    } else if TestInfo::meets(&t.warn_if, failures)? {
+        Ok(TestStatus::Warn)
+    } else {
+        Ok(TestStatus::Pass)
+    }
+}
+
+/// One line of run_results.json.
+struct RunResult {
+    name: String,
+    status: &'static str,
+    seconds: f64,
+    message: String,
+    failures: Option<f64>,
+}
+
 /// Runs the nodes of `order` (in execution order). Independent nodes run
-/// at the same time; a failing node causes the selected nodes downstream of
-/// it to be skipped.
+/// at the same time; a failing node (or failing test) causes the selected
+/// nodes downstream of it to be skipped.
 pub fn run(root: &Path, m: &Manifest, order: &[String], opts: &Options) -> Result<(), String> {
     check_upstream(root, m, order)?;
-    let deps = m.deps();
+    let started = Instant::now();
+    let deps_owned = run_deps(m, order);
+    let deps: BTreeMap<&str, Vec<&str>> = deps_owned
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.iter().map(|s| s.as_str()).collect()))
+        .collect();
+    let in_order: BTreeMap<&str, Vec<&str>> = deps
+        .iter()
+        .map(|(n, d)| {
+            let d = d.iter().copied().filter(|x| deps.contains_key(x)).collect();
+            (*n, d)
+        })
+        .collect();
+    let order = graph::topo_sort(&in_order)?;
     let total = order.len();
     let mut done = 0usize;
     let mut bad: HashSet<String> = HashSet::new();
-    let (mut n_ok, mut n_err, mut n_skip) = (0, 0, 0);
-    for wave in graph::waves(order, &deps) {
+    let mut results: Vec<RunResult> = vec![];
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for wave in graph::waves(&order, &in_order) {
         let jobs = opts.jobs.max(1);
         for chunk in wave.chunks(jobs) {
             // Nodes running at the same time share the cores (unless the
@@ -80,7 +198,10 @@ pub fn run(root: &Path, m: &Manifest, order: &[String], opts: &Options) -> Resul
                     .iter()
                     .map(|name| {
                         let node = &m.nodes[name];
-                        let failed_dep = node.deps.iter().find(|d| bad.contains(*d)).cloned();
+                        let failed_dep = deps[name.as_str()]
+                            .iter()
+                            .find(|d| bad.contains(**d))
+                            .map(|d| d.to_string());
                         s.spawn(move || {
                             let outcome = if let Some(e) = &node.error {
                                 Outcome::Failed(e.clone())
@@ -98,38 +219,140 @@ pub fn run(root: &Path, m: &Manifest, order: &[String], opts: &Options) -> Resul
             for (name, outcome) in outcomes {
                 done += 1;
                 let prefix = format!("[{done}/{total}]");
+                let mut result = RunResult {
+                    name: name.clone(),
+                    status: "success",
+                    seconds: 0.0,
+                    message: String::new(),
+                    failures: None,
+                };
                 match outcome {
                     Outcome::Ok { rows, ms } => {
-                        n_ok += 1;
+                        *counts.entry("OK").or_default() += 1;
                         println!("{prefix} OK    {name:<28} {rows:>10} rows  {ms:>6} ms");
+                        result.seconds = ms as f64 / 1000.0;
+                        result.message = format!("OK {rows}");
+                    }
+                    Outcome::Test {
+                        failures,
+                        status,
+                        ms,
+                    } => {
+                        let (word, st) = match status {
+                            TestStatus::Pass => ("PASS", "pass"),
+                            TestStatus::Warn => ("WARN", "warn"),
+                            TestStatus::Fail => ("FAIL", "fail"),
+                        };
+                        *counts.entry(word).or_default() += 1;
+                        if status == TestStatus::Fail {
+                            bad.insert(name.clone());
+                        }
+                        let what = if status == TestStatus::Pass {
+                            String::new()
+                        } else {
+                            format!("{failures} failures")
+                        };
+                        println!("{prefix} {word:<5} {name:<28} {what:>15}  {ms:>6} ms");
+                        result.status = st;
+                        result.seconds = ms as f64 / 1000.0;
+                        result.failures = Some(failures);
+                        result.message = if status == TestStatus::Pass {
+                            String::new()
+                        } else {
+                            format!("Got {failures} results")
+                        };
                     }
                     Outcome::Failed(err) => {
-                        n_err += 1;
+                        *counts.entry("ERROR").or_default() += 1;
                         bad.insert(name.clone());
                         println!(
                             "{prefix} ERROR {name}\n        {}",
                             err.trim().replace('\n', "\n        ")
                         );
+                        result.status = "error";
+                        result.message = err.trim().to_string();
                     }
                     Outcome::Skipped(dep) => {
-                        n_skip += 1;
+                        *counts.entry("SKIP").or_default() += 1;
                         bad.insert(name.clone());
                         println!("{prefix} SKIP  {name:<28} (upstream `{dep}` failed)");
+                        result.status = "skipped";
+                        result.message = format!("upstream `{dep}` failed");
                     }
                 }
+                results.push(result);
             }
         }
     }
-    println!("Done. OK={n_ok} ERROR={n_err} SKIP={n_skip}");
-    if n_err > 0 || n_skip > 0 {
+    let n = |k: &str| counts.get(k).copied().unwrap_or(0);
+    let mut summary = format!("Done. OK={}", n("OK"));
+    if m.nodes.values().any(|x| x.kind == NodeKind::Test) && opts.which != "run" {
+        summary += &format!(" PASS={} WARN={} FAIL={}", n("PASS"), n("WARN"), n("FAIL"));
+    }
+    summary += &format!(" ERROR={} SKIP={}", n("ERROR"), n("SKIP"));
+    println!("{summary}");
+    write_run_results(
+        root,
+        m,
+        &results,
+        started.elapsed().as_secs_f64(),
+        &opts.which,
+    )?;
+    let failed = n("ERROR") + n("SKIP") + n("FAIL");
+    if failed > 0 {
         Err(format!(
-            "{} quer{} did not complete",
-            n_err + n_skip,
-            if n_err + n_skip == 1 { "y" } else { "ies" }
+            "{failed} node{} did not succeed",
+            if failed == 1 { "" } else { "s" }
         ))
     } else {
         Ok(())
     }
+}
+
+/// Writes target/run_results.json, in dbt's format.
+fn write_run_results(
+    root: &Path,
+    m: &Manifest,
+    results: &[RunResult],
+    elapsed: f64,
+    which: &str,
+) -> Result<(), String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let unique_id = |name: &str| {
+        let node = &m.nodes[name];
+        let kind = match node.kind {
+            NodeKind::Model => "model",
+            NodeKind::Test => "test",
+        };
+        let project = node.fqn.first().map_or("castql", |p| p.as_str());
+        format!("{kind}.{project}.{name}")
+    };
+    let json = serde_json::json!({
+        "metadata": {
+            "dbt_schema_version": "https://schemas.getdbt.com/dbt/run-results/v6.json",
+            "dbt_version": "1.9.0",
+            "generated_at": crate::manifest::utc_timestamp(now.as_secs()),
+            "invocation_id": format!("{:016x}{:08x}", now.as_nanos() as u64, std::process::id()),
+            "env": {},
+        },
+        "results": results.iter().map(|r| serde_json::json!({
+            "unique_id": unique_id(&r.name),
+            "status": r.status,
+            "timing": [],
+            "thread_id": "Thread-1",
+            "execution_time": r.seconds,
+            "adapter_response": {},
+            "message": r.message,
+            "failures": r.failures,
+        })).collect::<Vec<_>>(),
+        "elapsed_time": elapsed,
+        "args": {"which": which},
+    });
+    let path = root.join("target/run_results.json");
+    let text = serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?;
+    std::fs::write(&path, text + "\n").map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Runs a node's program in the project root. A program with a result
@@ -183,5 +406,28 @@ fn execute(node: &Node, root: &Path, threads: Option<usize>) -> Outcome {
         .trim()
         .parse()
         .unwrap_or(0);
-    Outcome::Ok { rows, ms }
+    let Some(test) = &node.test else {
+        return Outcome::Ok { rows, ms };
+    };
+    // A custom fail_calc: the program wrote the count.
+    let failures = if test.counted {
+        let text = dst
+            .as_ref()
+            .and_then(|d| std::fs::read_to_string(d).ok())
+            .unwrap_or_default();
+        text.lines()
+            .nth(1)
+            .and_then(|l| l.trim().parse().ok())
+            .unwrap_or(0.0)
+    } else {
+        rows as f64
+    };
+    match judge(test, failures) {
+        Ok(status) => Outcome::Test {
+            failures,
+            status,
+            ms,
+        },
+        Err(e) => Outcome::Failed(e),
+    }
 }

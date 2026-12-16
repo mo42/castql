@@ -154,6 +154,40 @@ that projects written for dbt-duckdb run unchanged:
 castql run --project-dir my_dbt_project --target dev -s "tag:daily+" --vars '{start: 2024-01-01}'
 ```
 
+## Data tests
+Tests are dbt's: a test is a query that returns the failing rows, and it
+is compiled into a program like a model.
+- **Generic tests** are declared under `tests:` (or `data_tests:`) of
+  models, columns and source tables in the YAML files.
+  - `unique`, `not_null`, `accepted_values` and `relationships` are built
+    in, with dbt's SQL.
+  - More tests are `{% test name(model, column_name, …) %}` blocks in the
+    macros or in `tests/generic/`. A project may also replace the built-in
+    ones this way.
+  - Tests get dbt's names (`not_null_orders_order_id`).
+- **Singular tests** are the `.sql` files in `tests/` (dbt's
+  `test-paths`).
+- **Configs**: `severity`, `warn_if`, `error_if`, `where`, `limit`,
+  `fail_calc`, `enabled` and `tags`, set on the test, in `config:`, or for
+  folders under `data_tests:` in `dbt_project.yml`.
+- **Failing rows** are written to `target/out/tests/<test>.csv`.
+
+```sh
+castql test  -s orders        # the tests of orders
+castql build                  # models and tests, in dependency order
+castql ls -s "test_type:singular resource_type:test"
+```
+- **Selection**: selecting a model also selects its tests ("eager"
+  indirect selection), and `--exclude` removes them again. Tests can also
+  be selected with `test_name:`, `test_type:generic|singular` and
+  `resource_type:test`.
+- **What runs**: `castql run` runs models only, `castql test` tests only,
+  and `castql build` both.
+- **Failures**: in `build`, a test that fails with severity `error` skips
+  what is downstream of the models it tests. A warning does not.
+- **Results** are written to `target/run_results.json` in dbt's format.
+  Test statuses are `pass`, `warn` and `fail`, with a failure count.
+
 ## Scripts: tables as files
 A query file may also write tables, with
 [`CREATE TABLE`](https://duckdb.org/docs/stable/sql/statements/create_table),

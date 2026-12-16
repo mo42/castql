@@ -10,8 +10,29 @@ models:
         tests:
           - unique
           - not_null
+      - name: status
+        tests:
+          - accepted_values:
+              values: ["placed", "completed", "returned"]
+      - name: customer_id
+        tests:
+          - relationships:
+              to: ref('stg_customers')
+              field: customer_id
+              config:
+                severity: warn
+      - name: revenue
+        data_tests:
+          - non_negative:
+              where: "status <> 'returned'"
   - name: customers
     columns:
       - name: customer_id
         tests:
           - unique
+          - not_null
+      - name: country
+        tests:
+          - accepted_values:
+              values: ["DE", "US", "FR"]
+              severity: warn

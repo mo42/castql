@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """dbt conformance harness for castql.
 
-Runs a dbt-duckdb project through dbt and, unchanged, through castql, and
-compares every model: the same models, the same columns, the same rows (as
-DuckDB renders them as text, in any order).
+Runs a dbt-duckdb project through `dbt build` and, unchanged, through
+`castql build`, and compares every model (the same models, the same columns,
+the same rows, as DuckDB renders them as text, in any order) and every data
+test (the same tests, the same status and number of failures).
 
     pip install dbt-duckdb
     python3 tests/dbt/run.py [--castql target/debug/castql] [-k PROJECT] [-v]
@@ -78,7 +79,7 @@ def run_project(name, castql, verbose):
                        capture_output=True, text=True, env=env, cwd=dbt_dir)
     if r.returncode != 0:
         sys.exit(f"{name}: dbt failed:\n{r.stdout[-3000:]}\n{r.stderr[-2000:]}")
-    r = subprocess.run([castql, "run", "--portable", "-p", cq_dir], capture_output=True, text=True,
+    r = subprocess.run([castql, "build", "--portable", "-p", cq_dir], capture_output=True, text=True,
                        env={**env, **libduckdb_env()}, cwd=cq_dir)
     if verbose:
         print(r.stdout)
@@ -89,7 +90,7 @@ def run_project(name, castql, verbose):
     dbt_models = {n["name"] for n in dbt_manifest["nodes"].values()
                   if n["resource_type"] == "model" and n["config"].get("enabled", True)}
     cq_manifest = json.load(open(os.path.join(cq_dir, "target", "castql_manifest.json")))
-    cq_models = set(cq_manifest["nodes"])
+    cq_models = {n for n, v in cq_manifest["nodes"].items() if v["kind"] == "model"}
     failures = 0
     if dbt_models != cq_models:
         print(f"FAIL  {name}: models differ: dbt {sorted(dbt_models)}, castql {sorted(cq_models)}")
@@ -111,6 +112,22 @@ def run_project(name, castql, verbose):
             print(f"FAIL  {name}.{model}")
             print(f"      dbt:    {want_cols} {want[:6]}")
             print(f"      castql: {got_cols} {got[:6]}")
+
+    # Data tests: dbt's names, statuses and failure counts.
+    dbt_names = {uid: n["name"] for uid, n in dbt_manifest["nodes"].items() if n["resource_type"] == "test"}
+    dbt_results = json.load(open(os.path.join(dbt_dir, "target", "run_results.json")))["results"]
+    dbt_tests = {dbt_names[r["unique_id"]]: (r["status"], r["failures"])
+                 for r in dbt_results if r["unique_id"] in dbt_names}
+    cq_results = json.load(open(os.path.join(cq_dir, "target", "run_results.json")))["results"]
+    cq_tests = {r["unique_id"].split(".", 2)[2]: (r["status"], int(r["failures"]))
+                for r in cq_results if r["unique_id"].startswith("test.")}
+    for test in sorted(set(dbt_tests) | set(cq_tests)):
+        want, got = dbt_tests.get(test), cq_tests.get(test)
+        if want == got:
+            print(f"PASS  {name}.{test} ({want[0]})")
+        else:
+            failures += 1
+            print(f"FAIL  {name}.{test}: dbt {want}, castql {got}")
     if failures == 0:
         shutil.rmtree(tmp)
     else:
@@ -129,7 +146,7 @@ def main():
     if args.k:
         projects = [p for p in projects if p == args.k]
     failures = sum(run_project(p, os.path.abspath(args.castql), args.v) for p in projects)
-    print("all models agree" if failures == 0 else f"{failures} failure(s)")
+    print("all models and tests agree" if failures == 0 else f"{failures} failure(s)")
     sys.exit(1 if failures else 0)
 
 

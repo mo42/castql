@@ -25,6 +25,8 @@ pub struct DbtProject {
     pub models: Map<String, Json>,
     /// The `seeds:` config tree.
     pub seeds: Map<String, Json>,
+    /// The `data_tests:` (or `tests:`) config tree.
+    pub tests: Map<String, Json>,
 }
 
 /// The target of the profile: where a dbt-duckdb project's database is.
@@ -162,6 +164,210 @@ pub struct Properties {
     pub sources: BTreeMap<(String, String), SourceTable>,
     /// Model name -> its `config:` (and other settings, such as `tags`).
     pub models: BTreeMap<String, Map<String, Json>>,
+    /// The generic data tests (`tests:` / `data_tests:`) declared.
+    pub tests: Vec<TestSpec>,
+}
+
+/// What a generic data test tests.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TestTarget {
+    Model(String),
+    Source(String, String),
+}
+
+/// A generic data test from a property file.
+#[derive(Debug, Clone)]
+pub struct TestSpec {
+    /// The test node's name, as dbt makes it (`not_null_orders_order_id`).
+    pub name: String,
+    /// The test, as `{% test name %}` defines it (`not_null`); a package
+    /// prefix (`dbt_utils.`) is dropped.
+    pub test: String,
+    pub target: TestTarget,
+    pub column: Option<String>,
+    /// The test's arguments (not `model` and `column_name`).
+    pub args: Map<String, Json>,
+    pub config: Map<String, Json>,
+    /// The property file.
+    pub file: String,
+    /// Its folders below the model path (for the fqn).
+    pub dirs: Vec<String>,
+}
+
+/// Configs a test may set next to its arguments.
+const TEST_CONFIGS: [&str; 14] = [
+    "severity",
+    "where",
+    "limit",
+    "warn_if",
+    "error_if",
+    "fail_calc",
+    "store_failures",
+    "store_failures_as",
+    "enabled",
+    "tags",
+    "meta",
+    "alias",
+    "schema",
+    "database",
+];
+
+/// Python's `str()` of a YAML value, for test names.
+fn py_str(v: &Json) -> String {
+    match v {
+        Json::Null => "None".into(),
+        Json::Bool(true) => "True".into(),
+        Json::Bool(false) => "False".into(),
+        Json::String(s) => s.clone(),
+        Json::Number(n) => n.to_string(),
+        Json::Array(a) => format!(
+            "[{}]",
+            a.iter()
+                .map(|x| match x {
+                    Json::String(s) => format!("'{s}'"),
+                    other => py_str(other),
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Json::Object(_) => v.to_string(),
+    }
+}
+
+/// The name dbt gives a generic test (`synthesize_generic_test_names`):
+/// test, target and argument values. (dbt shortens it with an md5 hash from
+/// 64 characters on, but only for its file name.)
+pub fn test_name(test: &str, target: &TestTarget, args: &Map<String, Json>) -> String {
+    let test = test.replace('.', "_");
+    let identifier = match target {
+        TestTarget::Model(m) => format!("{test}_{m}"),
+        TestTarget::Source(s, t) => format!("source_{test}_{s}_{t}"),
+    };
+    let mut flat: Vec<String> = vec![];
+    let mut keys: Vec<&String> = args.keys().collect();
+    keys.sort();
+    for k in keys {
+        if k == "model" {
+            continue;
+        }
+        match &args[k] {
+            Json::Object(m) => flat.extend(m.values().map(py_str)),
+            Json::Array(a) => flat.extend(a.iter().map(py_str)),
+            v => flat.push(py_str(v)),
+        }
+    }
+    let clean: Vec<String> = flat
+        .iter()
+        .map(|a| {
+            let mut out = String::new();
+            let mut in_run = false;
+            for c in a.chars() {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    out.push(c);
+                    in_run = false;
+                } else if !in_run {
+                    out.push('_');
+                    in_run = true;
+                }
+            }
+            out
+        })
+        .collect();
+    format!("{identifier}_{}", clean.join("__"))
+}
+
+/// The tests of a `tests:` (or `data_tests:`) list.
+fn parse_tests(
+    owner: &Json,
+    target: &TestTarget,
+    column: Option<&str>,
+    file: &str,
+    dirs: &[String],
+    out: &mut Vec<TestSpec>,
+) -> Result<(), String> {
+    let list = owner
+        .get("data_tests")
+        .or(owner.get("tests"))
+        .and_then(|t| t.as_array());
+    for entry in list.into_iter().flatten() {
+        let (test, body) = match entry {
+            Json::String(s) => (s.clone(), Map::new()),
+            Json::Object(m) if m.len() == 1 => {
+                let (k, v) = m.iter().next().unwrap();
+                (k.clone(), map(Some(v)))
+            }
+            Json::Object(m) if m.contains_key("test_name") => (
+                m["test_name"].as_str().unwrap_or_default().to_string(),
+                m.clone(),
+            ),
+            _ => return Err(format!("{file}: cannot read test {entry}")),
+        };
+        let mut args = Map::new();
+        let mut config = map(body.get("config"));
+        let mut custom_name = None;
+        let mut column = column.map(String::from);
+        if let Some(Json::Object(a)) = body.get("arguments") {
+            args.extend(a.clone());
+        }
+        for (k, v) in &body {
+            match k.as_str() {
+                "config" | "arguments" | "test_name" | "description" => {}
+                "name" => custom_name = v.as_str().map(String::from),
+                "column_name" => column = v.as_str().map(String::from),
+                k if TEST_CONFIGS.contains(&k) => {
+                    config.insert(k.to_string(), v.clone());
+                }
+                _ => {
+                    args.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        let mut name_args = args.clone();
+        if let Some(c) = &column {
+            name_args.insert("column_name".into(), Json::from(c.clone()));
+        }
+        let bare = test.rsplit('.').next().unwrap_or(&test).to_string();
+        out.push(TestSpec {
+            name: custom_name.unwrap_or_else(|| test_name(&test, target, &name_args)),
+            test: bare,
+            target: target.clone(),
+            column,
+            args,
+            config,
+            file: file.to_string(),
+            dirs: dirs.to_vec(),
+        });
+    }
+    Ok(())
+}
+
+/// The tests of a model or source table and of its columns.
+fn parse_node_tests(
+    node: &Json,
+    target: &TestTarget,
+    file: &str,
+    dirs: &[String],
+    out: &mut Vec<TestSpec>,
+) -> Result<(), String> {
+    parse_tests(node, target, None, file, dirs, out)?;
+    for c in node
+        .get("columns")
+        .and_then(|c| c.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let Some(col) = c.get("name").and_then(|n| n.as_str()) else {
+            continue;
+        };
+        // `quote: true` keeps the column name as written.
+        let col = if c.get("quote") == Some(&Json::Bool(true)) {
+            format!("\"{col}\"")
+        } else {
+            col.to_string()
+        };
+        parse_tests(c, target, Some(&col), file, dirs, out)?;
+    }
+    Ok(())
 }
 
 fn yaml(text: &str, file: &str) -> Result<Json, String> {
@@ -214,6 +420,7 @@ impl DbtProject {
             vars: map(y.get("vars")),
             models: map(y.get("models")),
             seeds: map(y.get("seeds")),
+            tests: map(y.get("data_tests").or(y.get("tests"))),
         })
     }
 
@@ -378,6 +585,14 @@ pub fn load_properties(
         let text = crate::jinja::render_config(&text, &vars, Some(target))
             .map_err(|e| format!("{rel}: {e}"))?;
         let y = yaml(&text, &rel)?;
+        // Folders below the model path, for test fqns.
+        let dirs: Vec<String> = project
+            .model_paths
+            .iter()
+            .find_map(|d| f.strip_prefix(root.join(d)).ok())
+            .and_then(|p| p.parent())
+            .map(|p| p.iter().map(|c| c.to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
         for s in y
             .get("sources")
             .and_then(|s| s.as_array())
@@ -404,6 +619,13 @@ pub fn load_properties(
                     .unwrap_or(tname)
                     .to_string();
                 let key = (sname.to_string(), tname.to_string());
+                parse_node_tests(
+                    t,
+                    &TestTarget::Source(sname.to_string(), tname.to_string()),
+                    &rel,
+                    &dirs,
+                    &mut props.tests,
+                )?;
                 if props.sources.contains_key(&key) {
                     return Err(format!("{rel}: source `{sname}.{tname}` is declared twice"));
                 }
@@ -448,6 +670,13 @@ pub fn load_properties(
                 }
             }
             props.models.insert(name.to_string(), config);
+            parse_node_tests(
+                m,
+                &TestTarget::Model(name.to_string()),
+                &rel,
+                &dirs,
+                &mut props.tests,
+            )?;
         }
     }
     Ok(props)
@@ -577,6 +806,48 @@ mod tests {
     }
 
     #[test]
+    fn test_names_like_dbt() {
+        let m = |s: &str| TestTarget::Model(s.into());
+        let args = |j: Json| obj(j);
+        assert_eq!(
+            test_name(
+                "not_null",
+                &m("orders"),
+                &args(serde_json::json!({"column_name": "order_id"}))
+            ),
+            "not_null_orders_order_id"
+        );
+        assert_eq!(
+            test_name(
+                "accepted_values",
+                &m("orders"),
+                &args(
+                    serde_json::json!({"column_name": "status", "values": ["placed", "shipped"]})
+                )
+            ),
+            "accepted_values_orders_status__placed__shipped"
+        );
+        assert_eq!(
+            test_name(
+                "relationships",
+                &m("orders"),
+                &args(
+                    serde_json::json!({"column_name": "customer_id", "to": "ref('customers')", "field": "id"})
+                )
+            ),
+            "relationships_orders_customer_id__id__ref_customers_"
+        );
+        assert_eq!(
+            test_name(
+                "unique",
+                &TestTarget::Source("raw".into(), "orders".into()),
+                &args(serde_json::json!({"column_name": "id"}))
+            ),
+            "source_unique_raw_orders_id"
+        );
+    }
+
+    #[test]
     fn vars_are_scoped() {
         let p = DbtProject {
             name: "shop".into(),
@@ -588,6 +859,7 @@ mod tests {
             vars: obj(serde_json::json!({"a": 1, "b": 1, "shop": {"b": 2}, "other": {"c": 3}})),
             models: Map::new(),
             seeds: Map::new(),
+            tests: Map::new(),
         };
         let v = p.vars(&obj(serde_json::json!({"a": 9})));
         assert_eq!(

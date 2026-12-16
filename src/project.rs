@@ -50,6 +50,8 @@ pub struct Model {
     pub fqn: Vec<String>,
     /// The `source()` tables it reads, as `source.table`.
     pub sources: Vec<String>,
+    /// For a data test: how its result is judged.
+    pub test: Option<crate::manifest::TestInfo>,
     /// A template whose parse-mode rendering is not valid SQL (it may need
     /// the schemas of other queries): its dependencies are its `ref()`s,
     /// and it is parsed when compiled.
@@ -256,6 +258,132 @@ fn list_files(
     Ok(())
 }
 
+/// A query file (or generated test) to load.
+struct Entry {
+    name: String,
+    rel: PathBuf,
+    src: String,
+    fqn: Vec<String>,
+    config: serde_json::Map<String, serde_json::Value>,
+    /// For a test: its kind (`not_null`, `singular`), what it is declared
+    /// on, its column.
+    test: Option<(String, Option<String>, Option<String>)>,
+}
+
+fn disabled(config: &serde_json::Map<String, serde_json::Value>) -> bool {
+    config.get("enabled") == Some(&serde_json::Value::Bool(false))
+}
+
+/// dbt's fqn: the project, the folders below `base`, the name.
+fn node_fqn(project: &str, path: &Path, base: &Path, name: &str) -> Vec<String> {
+    let mut fqn = vec![project.to_string()];
+    if let Some(parent) = path.strip_prefix(base).ok().and_then(|p| p.parent()) {
+        fqn.extend(parent.iter().map(|c| c.to_string_lossy().into_owned()));
+    }
+    fqn.push(name.to_string());
+    fqn
+}
+
+fn jinja_str(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+/// A YAML value as a Jinja expression. Strings that call `ref()` or
+/// `source()` (`to: ref('customers')`) are expressions, as in dbt.
+fn jinja_value(v: &serde_json::Value) -> String {
+    use serde_json::Value as J;
+    match v {
+        J::Null => "none".into(),
+        J::Bool(b) => b.to_string(),
+        J::Number(n) => n.to_string(),
+        J::String(s) => {
+            let t = s.trim();
+            if (t.starts_with("ref(") || t.starts_with("source(")) && t.ends_with(')') {
+                t.to_string()
+            } else {
+                jinja_str(s)
+            }
+        }
+        J::Array(a) => format!(
+            "[{}]",
+            a.iter().map(jinja_value).collect::<Vec<_>>().join(", ")
+        ),
+        J::Object(m) => format!(
+            "{{{}}}",
+            m.iter()
+                .map(|(k, v)| format!("{}: {}", jinja_str(k), jinja_value(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// The template of a generic test: its macro called on the model (filtered
+/// by `where`), wrapped for `fail_calc` and `limit`.
+fn generic_test_sql(
+    t: &crate::dbt::TestSpec,
+    config: &serde_json::Map<String, serde_json::Value>,
+) -> String {
+    let model = match &t.target {
+        crate::dbt::TestTarget::Model(m) => format!("ref({})", jinja_str(m)),
+        crate::dbt::TestTarget::Source(s, tb) => {
+            format!("source({}, {})", jinja_str(s), jinja_str(tb))
+        }
+    };
+    let filter = config
+        .get("where")
+        .and_then(|w| w.as_str())
+        .map_or("none".to_string(), jinja_str);
+    let mut kwargs = vec![format!("model=__castql_where({model}, {filter})")];
+    if let Some(c) = &t.column {
+        kwargs.push(format!("column_name={}", jinja_str(c)));
+    }
+    for (k, v) in &t.args {
+        kwargs.push(format!("{k}={}", jinja_value(v)));
+    }
+    let call = format!("{{{{ test_{}({}) }}}}", t.test, kwargs.join(", "));
+    match fail_calc(config) {
+        Some(calc) => format!("select {calc} as failures from (\n{call}\n) dbt_internal_test"),
+        None => match config.get("limit") {
+            Some(l) if l.is_number() => {
+                format!("select * from (\n{call}\n) dbt_internal_test limit {l}")
+            }
+            _ => call,
+        },
+    }
+}
+
+/// A `fail_calc` other than `count(*)`.
+fn fail_calc(config: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    let calc = config.get("fail_calc")?.as_str()?.trim();
+    (calc.replace(' ', "").to_lowercase() != "count(*)").then(|| calc.to_string())
+}
+
+/// How a test's result is judged, from its config.
+fn test_info(
+    config: &serde_json::Map<String, serde_json::Value>,
+    test_name: String,
+    attached: Option<String>,
+    column: Option<String>,
+) -> crate::manifest::TestInfo {
+    let get = |k: &str, d: &str| {
+        config
+            .get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or(d)
+            .to_string()
+    };
+    crate::manifest::TestInfo {
+        severity: get("severity", "error").to_lowercase(),
+        warn_if: get("warn_if", "!= 0"),
+        error_if: get("error_if", "!= 0"),
+        counted: test_name != "singular" && fail_calc(config).is_some(),
+        test_name,
+        attached,
+        column,
+    }
+}
+
 impl Project {
     pub fn load(root: &Path) -> Result<Project, String> {
         Project::load_with(root, LoadOptions::default())
@@ -273,7 +401,7 @@ impl Project {
         };
         // Query files, with the folder whose subfolders make up their fqn.
         let mut sql_files: Vec<(PathBuf, PathBuf)> = vec![];
-        let (seed_dirs, seeds_recursive, macro_dirs) = match &dbt {
+        let (seed_dirs, seeds_recursive, macro_dirs, test_dirs) = match &dbt {
             Some(p) => {
                 for d in &p.model_paths {
                     let dir = root.join(d);
@@ -283,7 +411,10 @@ impl Project {
                         sql_files.extend(files.into_iter().map(|f| (f, dir.clone())));
                     }
                 }
-                (p.seed_paths.clone(), true, p.macro_paths.clone())
+                // dbt also reads test macros from tests/generic/.
+                let mut macros = p.macro_paths.clone();
+                macros.extend(p.test_paths.iter().map(|t| t.join("generic")));
+                (p.seed_paths.clone(), true, macros, p.test_paths.clone())
             }
             None => {
                 // `queries/` (or, in older projects, `models/`), else the root.
@@ -302,7 +433,8 @@ impl Project {
                 (
                     vec![PathBuf::from("seeds")],
                     false,
-                    vec![PathBuf::from("macros")],
+                    vec![PathBuf::from("macros"), PathBuf::from("tests/generic")],
+                    vec![PathBuf::from("tests")],
                 )
             }
         };
@@ -371,8 +503,15 @@ impl Project {
         );
         // Per query: its fqn and the configs from dbt_project.yml and the
         // property files.
-        let mut fqns: BTreeMap<String, (Vec<String>, serde_json::Map<String, serde_json::Value>)> =
-            BTreeMap::new();
+        #[allow(clippy::type_complexity)]
+        let mut fqns: BTreeMap<
+            String,
+            (
+                Vec<String>,
+                serde_json::Map<String, serde_json::Value>,
+                Option<crate::manifest::TestInfo>,
+            ),
+        > = BTreeMap::new();
         let mut models = BTreeMap::new();
         let mut parsed: Vec<(String, PathBuf, Parsed)> = vec![];
         // Per query: its SQL, its template, what rendering found.
@@ -386,14 +525,12 @@ impl Project {
                 Option<String>,
             ),
         > = BTreeMap::new();
+        // What to load: the models, then the singular and the generic tests.
+        let mut entries: Vec<Entry> = vec![];
         for (path, base) in sql_files {
             let name = path.file_stem().unwrap().to_string_lossy().to_string();
             let rel = path.strip_prefix(&root).unwrap_or(&path).to_path_buf();
-            let mut fqn = vec![project_name.clone()];
-            if let Some(parent) = path.strip_prefix(&base).ok().and_then(|p| p.parent()) {
-                fqn.extend(parent.iter().map(|c| c.to_string_lossy().into_owned()));
-            }
-            fqn.push(name.clone());
+            let fqn = node_fqn(&project_name, &path, &base, &name);
             let mut config = match &dbt {
                 Some(p) => crate::dbt::tree_config(&p.models, &fqn),
                 None => serde_json::Map::new(),
@@ -401,22 +538,107 @@ impl Project {
             if let Some(c) = props.models.get(&name) {
                 crate::dbt::merge_config(&mut config, c);
             }
-            if config.get("enabled") == Some(&serde_json::Value::Bool(false)) {
+            if disabled(&config) {
                 continue;
             }
+            let src =
+                std::fs::read_to_string(&path).map_err(|e| format!("{}: {}", rel.display(), e))?;
+            entries.push(Entry {
+                name,
+                rel,
+                src,
+                fqn,
+                config,
+                test: None,
+            });
+        }
+        let model_names: BTreeSet<String> = entries.iter().map(|e| e.name.clone()).collect();
+        let test_tree = dbt.as_ref().map(|p| p.tests.clone()).unwrap_or_default();
+        // Singular tests: the .sql files of the test paths, but those in
+        // `generic/`, which define generic tests (macros).
+        for d in &test_dirs {
+            let dir = root.join(d);
+            if !dir.is_dir() {
+                continue;
+            }
+            let mut files = vec![];
+            list_files(&dir, "sql", true, &mut files)?;
+            files.sort();
+            for path in files {
+                if path.strip_prefix(dir.join("generic")).is_ok() {
+                    continue;
+                }
+                let name = path.file_stem().unwrap().to_string_lossy().to_string();
+                let rel = path.strip_prefix(&root).unwrap_or(&path).to_path_buf();
+                let fqn = node_fqn(&project_name, &path, &dir, &name);
+                let config = crate::dbt::tree_config(&test_tree, &fqn);
+                if disabled(&config) {
+                    continue;
+                }
+                let src = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("{}: {}", rel.display(), e))?;
+                entries.push(Entry {
+                    name,
+                    rel,
+                    src,
+                    fqn,
+                    config,
+                    test: Some(("singular".into(), None, None)),
+                });
+            }
+        }
+        // Generic tests, declared in property files.
+        for t in &props.tests {
+            let attached = match &t.target {
+                // Tests of disabled or unknown models are left out (dbt
+                // warns about the latter).
+                crate::dbt::TestTarget::Model(m) if !model_names.contains(m) => continue,
+                crate::dbt::TestTarget::Model(m) => m.clone(),
+                crate::dbt::TestTarget::Source(s, tb) => format!("{s}.{tb}"),
+            };
+            let mut fqn = vec![project_name.clone()];
+            fqn.extend(t.dirs.iter().cloned());
+            fqn.push(t.name.clone());
+            let mut config = crate::dbt::tree_config(&test_tree, &fqn);
+            crate::dbt::merge_config(&mut config, &t.config);
+            if disabled(&config) {
+                continue;
+            }
+            if !renderer.has_macro(&format!("test_{}", t.test)) {
+                return Err(format!(
+                    "{}: test `{}` is not defined (a `{{% test {} %}}` block in the macros)",
+                    t.file, t.test, t.test
+                ));
+            }
+            entries.push(Entry {
+                name: t.name.clone(),
+                rel: PathBuf::from(&t.file).join(format!("{}.sql", t.name)),
+                src: generic_test_sql(t, &config),
+                fqn,
+                config,
+                test: Some((t.test.clone(), Some(attached), t.column.clone())),
+            });
+        }
+        for e in entries {
+            let Entry {
+                name,
+                rel,
+                src,
+                fqn,
+                mut config,
+                test,
+            } = e;
             if let Some((_, other, _)) = parsed
                 .iter()
                 .find(|(n, _, _)| n.eq_ignore_ascii_case(&name))
             {
                 return Err(format!(
-                    "duplicate query name `{}`: {} and {}",
+                    "duplicate name `{}`: {} and {}",
                     name,
                     other.display(),
                     rel.display()
                 ));
             }
-            let src =
-                std::fs::read_to_string(&path).map_err(|e| format!("{}: {}", rel.display(), e))?;
             let (sql, template, capture) = if crate::jinja::is_template(&src) {
                 let r = renderer
                     .render(
@@ -433,9 +655,12 @@ impl Project {
                 (src, None, Default::default())
             };
             crate::dbt::merge_config(&mut config, &capture.config);
-            if config.get("enabled") == Some(&serde_json::Value::Bool(false)) {
+            if disabled(&config) {
                 continue;
             }
+            let test = test.map(|(test_name, attached, column)| {
+                test_info(&config, test_name, attached, column)
+            });
             let (mut m, parse_error) = match parse_model_attach(&sql) {
                 Ok(m) => (m, None),
                 Err(e) if template.is_some() => (
@@ -462,7 +687,7 @@ impl Project {
                 };
                 m.attach.push(a.clone());
             }
-            fqns.insert(name.clone(), (fqn, config));
+            fqns.insert(name.clone(), (fqn, config, test));
             rendered.insert(name.clone(), (sql, template, capture, parse_error));
             parsed.push((name, rel, m));
         }
@@ -538,7 +763,7 @@ impl Project {
                 collect_stmt(s, &mut refs);
             }
             let (sql, template, capture, parse_error) = rendered.remove(&name).unwrap();
-            let (fqn, config) = fqns.remove(&name).unwrap();
+            let (fqn, config, test) = fqns.remove(&name).unwrap();
             let mut deps = BTreeSet::new();
             // ref() names a query or a seed (as in dbt, also in a comment:
             // `-- depends_on: {{ ref('x') }}`).
@@ -585,6 +810,7 @@ impl Project {
                         .map(|(s, t)| format!("{s}.{t}"))
                         .collect(),
                     parse_error,
+                    test,
                 },
             );
         }
@@ -608,7 +834,10 @@ impl Project {
     /// The file a query's output is written to, relative to the target
     /// output directory.
     pub fn output_file(&self, name: &str) -> String {
-        if self.is_upstream(name) {
+        if self.models.get(name).is_some_and(|m| m.test.is_some()) {
+            // A test's failing rows.
+            format!("tests/{name}.csv")
+        } else if self.is_upstream(name) {
             format!("{name}.parquet")
         } else {
             format!("{name}.csv")

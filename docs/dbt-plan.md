@@ -96,7 +96,10 @@ table names (`FROM orders`) keep working next to `ref()`.
    Still open: seed configs (`column_types`, `delimiter`), `alias` and
    `schema` configs, other packages' scoped vars, YAML selectors
    (`--selector`).
-4. Tests, `castql build`, `run_results.json`.
+4. Done: data tests (generic, with dbt's names, and singular), `castql
+   test` and `castql build` (failing tests skip what is downstream),
+   `run_results.json`. Still open: `store_failures` into a database,
+   unit tests (dbt 1.8), source freshness.
 5. Materializations: view/ephemeral inlining, incremental, external, and
    writing to a DuckDB file target.
 6. Runtime parameters: secrets from the environment, schema checks.

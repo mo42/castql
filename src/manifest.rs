@@ -25,6 +25,54 @@ pub struct Manifest {
 #[serde(rename_all = "lowercase")]
 pub enum NodeKind {
     Model,
+    /// A data test: its program writes the failing rows.
+    Test,
+}
+
+/// How a test's result is judged.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TestInfo {
+    /// `error` or `warn`.
+    pub severity: String,
+    /// When the failures count as a warning, e.g. `!= 0`.
+    pub warn_if: String,
+    /// When they count as an error.
+    pub error_if: String,
+    /// Whether the program writes the failure count (a custom `fail_calc`)
+    /// rather than the failing rows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub counted: bool,
+    /// The generic test (`not_null`), or `singular`.
+    pub test_name: String,
+    /// The model (or `source.table`) a generic test is declared on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+}
+
+impl TestInfo {
+    /// Whether `failures` meets a condition such as `!= 0` or `>10`.
+    pub fn meets(cond: &str, failures: f64) -> Result<bool, String> {
+        let c = cond.trim();
+        let ops = ["!=", "<>", ">=", "<=", "==", ">", "<", "="];
+        let op = ops
+            .iter()
+            .find(|op| c.starts_with(**op))
+            .ok_or_else(|| format!("cannot read the test condition `{cond}`"))?;
+        let n: f64 = c[op.len()..]
+            .trim()
+            .parse()
+            .map_err(|_| format!("cannot read the test condition `{cond}`"))?;
+        Ok(match *op {
+            "!=" | "<>" => failures != n,
+            ">=" => failures >= n,
+            "<=" => failures <= n,
+            ">" => failures > n,
+            "<" => failures < n,
+            _ => failures == n,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -66,6 +114,9 @@ pub struct Node {
     /// The values given to `config()` in its template.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub config: serde_json::Map<String, serde_json::Value>,
+    /// For a test: how its result is judged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test: Option<TestInfo>,
     /// Why the node did not compile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -127,5 +178,48 @@ impl Manifest {
 impl Default for Manifest {
     fn default() -> Self {
         Manifest::new()
+    }
+}
+
+/// `YYYY-MM-DDTHH:MM:SS+00:00` for seconds since the epoch.
+pub fn utc_timestamp(secs: u64) -> String {
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}+00:00",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamps() {
+        assert_eq!(utc_timestamp(0), "1970-01-01T00:00:00+00:00");
+        assert_eq!(utc_timestamp(1709251199), "2024-02-29T23:59:59+00:00");
+    }
+
+    #[test]
+    fn test_conditions() {
+        assert!(TestInfo::meets("!= 0", 2.0).unwrap());
+        assert!(!TestInfo::meets("!=0", 0.0).unwrap());
+        assert!(TestInfo::meets(">10", 11.0).unwrap());
+        assert!(!TestInfo::meets(">= 10", 9.0).unwrap());
+        assert!(TestInfo::meets("= 3", 3.0).unwrap());
+        assert!(TestInfo::meets("bogus", 1.0).is_err());
     }
 }

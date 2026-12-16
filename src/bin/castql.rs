@@ -13,9 +13,11 @@ USAGE:
     castql <COMMAND> [OPTIONS] [SELECTOR...]
 
 COMMANDS:
-    run      Run the selected queries in dependency order
-    build    Same as run (for now)
-    ls       List the selected queries in execution order
+    run      Run the selected queries (models) in dependency order
+    test     Run the data tests of the selection
+    build    Run models and their tests; a failing test skips what is
+             downstream of the model it tests
+    ls       List the selected nodes in execution order
 
     Before running, castql compiles what changed with castqlc (found next
     to castql, else on PATH), unless --no-compile is given. The commands
@@ -174,7 +176,7 @@ fn compile(cli: &Cli, root: &Path) -> Result<(), String> {
 }
 
 fn run(cli: &Cli) -> Result<(), String> {
-    if !["run", "build", "ls"].contains(&cli.command.as_str()) {
+    if !["run", "test", "build", "ls"].contains(&cli.command.as_str()) {
         return Err(format!("unknown command `{}`", cli.command));
     }
     let root = cli
@@ -185,7 +187,13 @@ fn run(cli: &Cli) -> Result<(), String> {
         compile(cli, &root)?;
     }
     let manifest = Manifest::load(&root)?;
-    let order = exec::plan(&manifest, &cli.select, &cli.exclude)?;
+    use castql::manifest::NodeKind;
+    let kinds: &[NodeKind] = match cli.command.as_str() {
+        "run" => &[NodeKind::Model],
+        "test" => &[NodeKind::Test],
+        _ => &[NodeKind::Model, NodeKind::Test],
+    };
+    let order = exec::plan(&manifest, &cli.select, &cli.exclude, kinds)?;
     match cli.command.as_str() {
         "ls" => {
             for name in &order {
@@ -193,6 +201,14 @@ fn run(cli: &Cli) -> Result<(), String> {
             }
             Ok(())
         }
-        _ => exec::run(&root, &manifest, &order, &exec::Options { jobs: cli.jobs }),
+        which => exec::run(
+            &root,
+            &manifest,
+            &order,
+            &exec::Options {
+                jobs: cli.jobs,
+                which: which.to_string(),
+            },
+        ),
     }
 }

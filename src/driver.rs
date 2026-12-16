@@ -444,6 +444,7 @@ fn render(
         sql: r.sql,
         config: model.config.clone(),
         parse_error: None,
+        test: model.test.clone(),
     }))
 }
 
@@ -690,7 +691,11 @@ pub fn compile_project(
         manifest.nodes.insert(
             name.clone(),
             Node {
-                kind: NodeKind::Model,
+                kind: if model.test.is_some() {
+                    NodeKind::Test
+                } else {
+                    NodeKind::Model
+                },
                 path: model.path.to_string_lossy().into_owned(),
                 fqn: model.fqn.clone(),
                 tags: model
@@ -710,6 +715,7 @@ pub fn compile_project(
                     .collect(),
                 columns,
                 config: model.config.clone(),
+                test: model.test.clone(),
                 error,
                 skipped,
             },

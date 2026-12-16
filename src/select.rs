@@ -10,7 +10,7 @@
 //!   `resource_type:`, `source:` (the nodes reading a source, with `+`).
 //!   Values may contain `*` and `?` wildcards.
 
-use crate::manifest::{Manifest, Node};
+use crate::manifest::{Manifest, Node, NodeKind};
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -132,7 +132,22 @@ fn matches(name: &str, node: &Node, method: &str, value: &str) -> Result<bool, S
         }
         "tag" => node.tags.iter().any(|t| glob(value, t)),
         "package" => node.fqn.first().is_some_and(|p| glob(value, p)),
-        "resource_type" => value == "model",
+        "resource_type" => match node.kind {
+            NodeKind::Model => glob(value, "model"),
+            NodeKind::Test => glob(value, "test"),
+        },
+        "test_name" => node
+            .test
+            .as_ref()
+            .is_some_and(|t| glob(value, &t.test_name)),
+        "test_type" => node.test.as_ref().is_some_and(|t| {
+            let ty = if t.test_name == "singular" {
+                "singular"
+            } else {
+                "generic"
+            };
+            glob(value, ty)
+        }),
         m if m.starts_with("config.") => node
             .config
             .get(&m["config.".len()..])
@@ -266,10 +281,19 @@ pub fn select(
     Ok(chosen)
 }
 
+/// The nodes any of `args` selects (none when empty).
+pub fn matching(m: &Manifest, args: &[String]) -> Result<BTreeSet<String>, String> {
+    if args.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let all = select(m, &[], &[])?;
+    let rest = select(m, &[], args)?;
+    Ok(all.difference(&rest).cloned().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::NodeKind;
 
     fn node(path: &str, deps: &[&str], tags: &[&str], config: Json) -> Node {
         let name = path.rsplit('/').next().unwrap().trim_end_matches(".sql");
@@ -296,6 +320,7 @@ mod tests {
                 Json::Object(m) => m,
                 _ => Default::default(),
             },
+            test: None,
             error: None,
             skipped: None,
         }

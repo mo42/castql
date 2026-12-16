@@ -438,3 +438,66 @@ fn dbt_project_layout() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("[1/1] OK    totals"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn data_tests_gate_build() {
+    let dir = std::env::temp_dir().join(format!("castql-tests-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for d in ["models", "tests"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    let write = |p: &str, s: &str| std::fs::write(dir.join(p), s).unwrap();
+    write("dbt_project.yml", "name: t\n");
+    write(
+        "models/base.sql",
+        "select * from (values (1, 'a'), (1, 'b'), (2, null)) v(id, tag)",
+    );
+    write(
+        "models/after.sql",
+        "select count(*) as n from {{ ref('base') }}",
+    );
+    write("models/other.sql", "select 42 as x");
+    write(
+        "models/schema.yml",
+        "version: 2\nmodels:\n  - name: base\n    columns:\n      - name: id\n        tests: [unique]\n      - name: tag\n        tests:\n          - not_null:\n              config: {severity: warn}\n",
+    );
+    write(
+        "tests/no_big_x.sql",
+        "select * from {{ ref('other') }} where x > 100",
+    );
+    let castql = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_castql"))
+            .args(args)
+            .arg("--portable")
+            .arg("-p")
+            .arg(&dir)
+            .output()
+            .unwrap()
+    };
+    let out = castql(&["build"]);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(!out.status.success(), "{stdout}");
+    assert!(stdout.contains("FAIL  unique_base_id"), "{stdout}");
+    assert!(stdout.contains("WARN  not_null_base_tag"), "{stdout}");
+    assert!(stdout.contains("SKIP  after"), "{stdout}");
+    assert!(
+        stdout.contains("OK    other") && stdout.contains("PASS  no_big_x"),
+        "{stdout}"
+    );
+    // The failing rows are kept.
+    let rows = std::fs::read_to_string(dir.join("target/out/tests/unique_base_id.csv")).unwrap();
+    assert_eq!(rows, "unique_field,n_records\n1,2\n");
+    let results = std::fs::read_to_string(dir.join("target/run_results.json")).unwrap();
+    assert!(results.contains("\"test.t.unique_base_id\"") && results.contains("\"fail\""));
+    // `run` runs models only; `test -s base` runs base's tests only.
+    let out = castql(&["run"]);
+    assert!(out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("unique_base_id"));
+    let out = castql(&["test", "-s", "base"]);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        stdout.contains("[2/2]") && !stdout.contains("no_big_x"),
+        "{stdout}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
