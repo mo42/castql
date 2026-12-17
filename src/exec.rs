@@ -18,6 +18,10 @@ pub struct Options {
     pub full_refresh: bool,
     /// Do not copy results into the target's DuckDB database.
     pub no_publish: bool,
+    /// Compiles the project again (castqlc) and returns the new manifest:
+    /// for the nodes whose templates query what runs before them
+    /// (`compile_at_run`). None with `--no-compile`.
+    pub recompile: Option<Box<dyn Fn() -> Result<Manifest, String>>>,
 }
 
 enum Outcome {
@@ -46,8 +50,8 @@ enum TestStatus {
     Fail,
 }
 
-/// The selected nodes of the given kinds, in execution order. As in dbt
-/// ("eager" indirect selection), the tests of selected models are selected
+/// The selected nodes of the given kinds, in execution order. With
+/// "eager" indirect selection, the tests of selected models are selected
 /// too, unless excluded (or one of the nodes they test is).
 pub fn plan(
     m: &Manifest,
@@ -75,8 +79,8 @@ pub fn plan(
         .collect())
 }
 
-/// The dependencies to run `order` by: the manifest's, and (as in `dbt
-/// build`) a model also waits for the tests of the models it reads, when
+/// The dependencies to run `order` by: the manifest's, and (in `build`)
+/// a model also waits for the tests of the models it reads, when
 /// everything such a test reads is upstream of the model (so no cycle can
 /// form).
 fn run_deps(m: &Manifest, order: &[String]) -> BTreeMap<String, Vec<String>> {
@@ -154,7 +158,7 @@ fn check_upstream(root: &Path, m: &Manifest, order: &[String]) -> Result<(), Str
     Ok(())
 }
 
-/// How a test's failures are judged (as dbt: `error_if` for severity
+/// How a test's failures are judged (`error_if` for severity
 /// error, then `warn_if`).
 fn judge(t: &TestInfo, failures: f64) -> Result<TestStatus, String> {
     if t.severity == "error" && TestInfo::meets(&t.error_if, failures)? {
@@ -201,9 +205,43 @@ pub fn run(root: &Path, m: &Manifest, order: &[String], opts: &Options) -> Resul
     // The models whose results are copied into the target database.
     let mut publish: Vec<String> = vec![];
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    // The manifest as of now: compiled again before the nodes whose
+    // templates query what runs before them.
+    let mut cur = m.clone();
     for wave in graph::waves(&order, &in_order) {
         let jobs = opts.jobs.max(1);
         for chunk in wave.chunks(jobs) {
+            let mut compile_errors: BTreeMap<String, String> = BTreeMap::new();
+            let pending: Vec<&String> = chunk
+                .iter()
+                .filter(|n| {
+                    let node = &cur.nodes[*n];
+                    (node.compile_at_run || node.deferred.is_some())
+                        && !deps[n.as_str()].iter().any(|d| bad.contains(*d))
+                })
+                .collect();
+            if !pending.is_empty() {
+                match &opts.recompile {
+                    Some(f) => match f() {
+                        Ok(new) => cur = new,
+                        Err(e) => {
+                            for n in &pending {
+                                compile_errors.insert((*n).clone(), e.clone());
+                            }
+                        }
+                    },
+                    None => {
+                        for n in pending.iter().filter(|n| cur.nodes[**n].deferred.is_some()) {
+                            compile_errors.insert(
+                                (*n).clone(),
+                                "its template queries what runs before it, so it is compiled when it runs (not with --no-compile)".into(),
+                            );
+                        }
+                    }
+                }
+            }
+            let cur = &cur;
+            let compile_errors = &compile_errors;
             // Nodes running at the same time share the cores (unless the
             // user chose a thread count).
             let threads = std::env::var_os("CASTQL_THREADS").is_none().then(|| {
@@ -214,15 +252,21 @@ pub fn run(root: &Path, m: &Manifest, order: &[String], opts: &Options) -> Resul
                 let handles: Vec<_> = chunk
                     .iter()
                     .map(|name| {
-                        let node = &m.nodes[name];
+                        let node = &cur.nodes[name];
                         let failed_dep = deps[name.as_str()]
                             .iter()
                             .find(|d| bad.contains(**d))
                             .map(|d| d.to_string());
                         let full_refresh = opts.full_refresh;
                         s.spawn(move || {
-                            let outcome = if let Some(e) = &node.error {
+                            let outcome = if let Some(e) = compile_errors.get(name) {
                                 Outcome::Failed(e.clone())
+                            } else if let Some(e) = &node.error {
+                                Outcome::Failed(e.clone())
+                            } else if let Some(why) =
+                                node.deferred.as_ref().filter(|_| failed_dep.is_none())
+                            {
+                                Outcome::Failed(why.clone())
                             } else if let Some(d) = node.skipped.clone().or(failed_dep) {
                                 Outcome::Skipped(d)
                             } else if node.inlined {
@@ -254,7 +298,7 @@ pub fn run(root: &Path, m: &Manifest, order: &[String], opts: &Options) -> Resul
                     } => {
                         *counts.entry("OK").or_default() += 1;
                         let how = if incremental { " (incremental)" } else { "" };
-                        if m.nodes[&name].kind == NodeKind::Model {
+                        if cur.nodes[&name].kind != NodeKind::Test {
                             publish.push(name.clone());
                         }
                         println!("{prefix} OK    {name:<28} {rows:>10} rows  {ms:>6} ms{how}");
@@ -263,7 +307,7 @@ pub fn run(root: &Path, m: &Manifest, order: &[String], opts: &Options) -> Resul
                     }
                     Outcome::Inlined => {
                         *counts.entry("OK").or_default() += 1;
-                        let what = &m.nodes[&name].materialized;
+                        let what = &cur.nodes[&name].materialized;
                         println!("{prefix} OK    {name:<28} inlined ({what})");
                         result.message = format!("inlined ({what})");
                     }
@@ -320,7 +364,7 @@ pub fn run(root: &Path, m: &Manifest, order: &[String], opts: &Options) -> Resul
     }
     let n = |k: &str| counts.get(k).copied().unwrap_or(0);
     let mut summary = format!("Done. OK={}", n("OK"));
-    if m.nodes.values().any(|x| x.kind == NodeKind::Test) && opts.which != "run" {
+    if cur.nodes.values().any(|x| x.kind == NodeKind::Test) && opts.which != "run" {
         summary += &format!(" PASS={} WARN={} FAIL={}", n("PASS"), n("WARN"), n("FAIL"));
     }
     summary += &format!(" ERROR={} SKIP={}", n("ERROR"), n("SKIP"));
@@ -337,7 +381,7 @@ pub fn run(root: &Path, m: &Manifest, order: &[String], opts: &Options) -> Resul
         .as_ref()
         .filter(|_| !opts.no_publish && !publish.is_empty())
     {
-        publish_results(root, m, p, &publish)?;
+        publish_results(root, &cur, p, &publish)?;
     }
     let failed = n("ERROR") + n("SKIP") + n("FAIL");
     if failed > 0 {
@@ -351,7 +395,7 @@ pub fn run(root: &Path, m: &Manifest, order: &[String], opts: &Options) -> Resul
 }
 
 /// Copies the results of `names` into the target's DuckDB database, as
-/// dbt-duckdb leaves them there: tables, and views over external files.
+/// the DuckDB profile expects them: tables, and views over external files.
 fn publish_results(
     root: &Path,
     m: &Manifest,
@@ -429,7 +473,7 @@ fn publish_results(
     Ok(())
 }
 
-/// Writes target/run_results.json, in dbt's format.
+/// Writes target/run_results.json (run results schema v6).
 fn write_run_results(
     root: &Path,
     m: &Manifest,
@@ -445,6 +489,7 @@ fn write_run_results(
         let kind = match node.kind {
             NodeKind::Model => "model",
             NodeKind::Test => "test",
+            NodeKind::Snapshot => "snapshot",
         };
         let project = node.fqn.first().map_or("castql", |p| p.as_str());
         format!("{kind}.{project}.{name}")
@@ -481,7 +526,9 @@ fn write_run_results(
 /// rows its last statement affected).
 fn execute(node: &Node, root: &Path, threads: Option<usize>, full_refresh: bool) -> Outcome {
     let dst = node.output.as_ref().map(|o| root.join(o));
-    // An incremental model builds on its previous output, if it has one.
+    // An incremental model builds on its previous output, if it has one
+    // (a snapshot always: --full-refresh does not rebuild snapshots).
+    let full_refresh = full_refresh && node.kind != NodeKind::Snapshot;
     let incremental =
         !full_refresh && node.bin_incremental.is_some() && dst.as_ref().is_some_and(|d| d.exists());
     let bin = if incremental {

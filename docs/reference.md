@@ -46,7 +46,7 @@ that, it calls `castqlc compile` when `castqlc` is installed (next to
 passes the commands `compile`, `graph`, `emit`, `explain` and `clean` on to
 `castqlc`.
 
-Selection follows dbt, including its syntax:
+Selection uses node selectors:
 - a query's name, a folder (`staging`, `shop.staging`) or a path
   (`models/staging`), with `*` and `?` wildcards
 - the methods `tag:`, `path:`, `file:`, `fqn:`, `package:`,
@@ -85,7 +85,7 @@ C++ libraries are installed (`glibc-static`, `libstdc++-static`), which
 saves about 1 ms per start; `--dynamic` turns that off.
 
 ## Jinja
-Query files are Jinja templates, as in dbt. Macros are the
+Query files are Jinja templates. Macros are the
 `{% macro %}` blocks in `macros/**/*.sql`, and they can be called from any
 query and from each other:
 ```sql
@@ -102,16 +102,35 @@ WHERE day >= '{{ var("start", "2024-01-01") }}'
   table name (`FROM orders`) also still works.
 - `var('x', default)` takes its values from `--vars '{"x": …}'` (JSON).
 - `config(...)` values are recorded in the manifest.
-- These work as in dbt: `env_var`, `this`, `target`, `execute`, `log`,
+- These work as templates expect: `env_var`, `this`, `target`, `execute`, `log`,
   `exceptions.raise_compiler_error`, `return()` in macros, `{% test %}`
   blocks (as `test_<name>` macros), `tojson`, `fromjson`, `zip`, `set`,
   and the Python string and dict methods.
 - `adapter.get_columns_in_relation(ref('x'))` returns the columns of
-  query `x`.
-- `run_query` and `statement` are not supported, because templates are
-  rendered when castql compiles. `source()` is not supported yet.
+  query `x`, as `Column` objects (`is_string()`, `data_type`, …).
+- Portable SQL helpers are built in, in the `dbt` namespace that
+  templates call them by: `dbt.dateadd`, `dbt.datediff`,
+  `dbt.date_trunc`, `dbt.last_day`, `dbt.date_spine`, `dbt.concat`,
+  `dbt.hash`, `dbt.safe_cast`, `dbt.split_part`, `dbt.listagg`,
+  `dbt.type_string` (and the other `type_*`), `dbt.any_value`,
+  `dbt.bool_or`, the array helpers and more (`src/builtin_macros.rs`).
+  Each dispatches, so a project or package can replace it.
+  `adapter.dispatch` finds `duckdb__`/`default__` implementations,
+  following the project's `dispatch:` search order.
+- **Queries at compile time**: `run_query`, `{% call statement(…) %}`
+  with `load_result`, `load_relation`, `adapter.get_relation` and
+  `adapter.load_relation` run in DuckDB (libduckdb) when castqlc
+  compiles. That database has the target's DuckDB files attached
+  (read-only), the seeds, the outputs of earlier runs, and the inlined
+  views and ephemeral models, each under its own name.
+  - A query whose template queries a model that has not been built yet is
+    *deferred*: `castqlc` reports `DEFER`, and `castql` compiles it when
+    it runs, after what it reads (this needs `castqlc` next to `castql`).
+  - A query whose template ran queries is compiled again when it runs, so
+    it sees the data of that run. `castql --no-compile` runs what was
+    compiled before instead.
 
-A template is rendered twice, as in dbt. When the project loads, it is
+A template is rendered twice. When the project loads, it is
 rendered with `execute` false to find its `ref()`s and `config()`. If the
 result is not valid SQL (for example, because column lists are still
 empty), its `ref()`s alone are its dependencies. When it compiles, it is
@@ -123,16 +142,36 @@ must also appear where parsing sees it, for example as
 `-- depends_on: {{ ref('x') }}`. SQL that only looks like Jinja (such as
 `format('{{}}')`) goes in a `{% raw %}` block.
 
-## dbt projects
-A folder with a `dbt_project.yml` is a dbt project, and castql's goal is
-that projects written for dbt-duckdb run unchanged:
+## Projects with a project file
+A folder with a `dbt_project.yml` is read in that project format, and
+castql's goal is that existing DuckDB projects in it run unchanged:
 - **`dbt_project.yml`**: castql reads `name`, `profile`, `model-paths`,
-  `seed-paths`, `macro-paths` and `vars` (global and scoped to the
-  project). It also reads the `models:` config tree: `+key` configs per
-  folder and per model, where deeper levels win, `tags` add up and `meta`
-  merges.
+  `seed-paths`, `macro-paths`, `test-paths`, `snapshot-paths`,
+  `packages-install-path`, `dispatch` and `vars` (global and scoped to the
+  project). It also reads the `models:`, `snapshots:` and `data_tests:`
+  config trees: `+key` configs per folder and per model, where deeper
+  levels win, `tags` add up and `meta` merges.
+- **Packages** are read from `dbt_packages/` (or
+  `packages-install-path`), where the usual package installer puts them;
+  castql does not download them. A `local:` package in `packages.yml` is
+  read from its folder when it is not installed.
+  - Their macros and generic tests are available in their namespaces
+    (`my_package.star(…)`), and dispatch follows the project's
+    `dispatch:` config, so a project can override a package's
+    implementation. An unqualified call in a package's macro finds that
+    package's macros first, then the root project's, then the builtin
+    ones.
+  - Their models, seeds, snapshots, sources and tests are built with the
+    project's. A package's configs come from its own project file, with
+    the root project's config tree for that package (`models:
+    my_package: …`) applied over them; its `var()`s see its own vars,
+    then the root's global vars, then the root's vars scoped to the
+    package, then `--vars`.
+  - `ref('my_package', 'x')` names a package's model; model names must be
+    unique across packages. Selection by `package:my_package` works.
+    Unique ids carry the package (`model.my_package.x`).
 - **YAML files next to the models**:
-  - `sources:` are read with dbt-duckdb's conventions. A source with an
+  - `sources:` follow the DuckDB conventions. A source with an
     `external_location` (in `meta:` or `config:`, formatted with `{name}`
     and `{identifier}`) reads that file, or that table function, such as
     `read_csv(...)`. Any other source is a table in the target's DuckDB
@@ -143,20 +182,25 @@ that projects written for dbt-duckdb run unchanged:
   `target` in templates and the databases of sources. Without a profile,
   the target is an in-memory DuckDB database named `dev`.
 - **Rendering**: all YAML files are rendered with `env_var()` and `var()`
-  first, as in dbt.
+  first.
 - **Models**: `enabled: false` leaves a model out. How a model is
   written follows its `materialized` config (see below).
-- **Output**: compiled SQL goes to `target/compiled/<project>/…`, as in
-  dbt. castql's manifest is `target/castql_manifest.json`, so it doesn't
-  collide with dbt's own `target/manifest.json`.
+- **Output**: compiled SQL goes to `target/compiled/<package>/…`.
+  castql's own manifest is `target/castql_manifest.json`. castqlc also
+  writes `target/manifest.json` (manifest schema v12), for the tools that
+  read it: lineage (`parent_map`, `child_map`), nodes
+  with their configs, raw and compiled code, columns (with castql's
+  types), tests with their arguments, seeds and sources. Unique ids are
+  castql's, as in `run_results.json`: a generic test's has no hash
+  suffix.
 
 ```sh
-castql run --project-dir my_dbt_project --target dev -s "tag:daily+" --vars '{start: 2024-01-01}'
+castql run --project-dir my_project --target dev -s "tag:daily+" --vars '{start: 2024-01-01}'
 ```
 
 ### Materializations
-The default is `view`, as in dbt. Queries outside dbt projects default to
-`table`.
+The default is `view`. Queries in projects without a project file
+default to `table`.
 
 | `materialized` | What castql does |
 |---|---|
@@ -164,7 +208,8 @@ The default is `view`, as in dbt. Queries outside dbt projects default to
 | `view` | Inlined into the models that read it: compiled into their programs, so it has no program or file of its own. A view that no model reads is written like a table |
 | `ephemeral` | Always inlined, never written |
 | `incremental` | See below |
-| `external` | Writes dbt-duckdb's `location` (by default `<external_root>/<name>.<format>`), as `format` `parquet` (the default) or `csv`; readers read that file |
+| `external` | Writes its `location` (by default `<external_root>/<name>.<format>`), as `format` `parquet` (the default) or `csv`; readers read that file |
+| `snapshot` | See Snapshots below |
 
 - **Inlining** fuses a view into each reader, so the optimizer works on
   the whole query. It also means that `castql run -s stg_orders` does
@@ -174,14 +219,14 @@ The default is `view`, as in dbt. Queries outside dbt projects default to
     written (`is_incremental()` is false).
   - Later runs render it with `is_incremental()` true and `{{ this }}`
     naming the previous output. The new rows are then merged as
-    `incremental_strategy` says: `delete+insert` (dbt-duckdb's default,
+    `incremental_strategy` says: `delete+insert` (the default,
     keyed by `unique_key`, honouring `incremental_predicates`), `append`,
     or `merge` (with a `unique_key`, replacing whole rows).
   - Both runs must give the same columns and types. A model whose columns
     change needs `--full-refresh`.
 - **Publishing**: when the profile's target has a database file (`path`),
   each run copies the results of the models it ran into that database,
-  as dbt-duckdb leaves them: tables, and views over external files.
+  as tables, and as views over external files.
   - This needs libduckdb (see Inputs).
   - `--no-publish` skips it.
   - Inlined views are not published.
@@ -191,18 +236,43 @@ castql build                    # incremental models build on their last output
 castql build --full-refresh     # rebuild them from scratch
 ```
 
+### Snapshots
+Snapshots record how rows change over time (type 2 slowly changing
+dimensions):
+- **Where**: `{% snapshot name %}…{% endsnapshot %}` blocks in the
+  snapshot paths, and `snapshots:` entries with a `relation:`
+  (`ref('x')` or `source('s', 't')`) in the YAML files.
+- **Configs**: `unique_key` (a column or a list), `strategy` `timestamp`
+  (with `updated_at`) or `check` (with `check_cols`, `all` or a list),
+  `hard_deletes` (`ignore`, `invalidate`, `new_record`; or the older
+  `invalidate_hard_deletes`), `dbt_valid_to_current` and
+  `snapshot_meta_column_names`.
+- **Columns**: the query's, then `dbt_scd_id`, `dbt_updated_at`,
+  `dbt_valid_from`, `dbt_valid_to` (and `dbt_is_deleted` with
+  `new_record`), with the values tools reading snapshots expect.
+- **Runs**: a snapshot is built like an incremental model, with two
+  programs. The first run selects the current rows. Later runs close the
+  versions that changed or were deleted (`dbt_valid_to`) and add the new
+  ones. `--full-refresh` does not rebuild snapshots.
+- **Commands**: `castql snapshot` runs the snapshots, `castql build` runs
+  them with the models, and `castql run` leaves them out.
+  `resource_type:snapshot` selects them.
+- They are written to `target/out/<name>.parquet` and published to the
+  target's schema (a legacy `target_schema` is ignored).
+
 ## Data tests
-Tests are dbt's: a test is a query that returns the failing rows, and it
+A data test is a query that returns the failing rows, and it
 is compiled into a program like a model.
 - **Generic tests** are declared under `tests:` (or `data_tests:`) of
   models, columns and source tables in the YAML files.
   - `unique`, `not_null`, `accepted_values` and `relationships` are built
-    in, with dbt's SQL.
+    in.
   - More tests are `{% test name(model, column_name, …) %}` blocks in the
     macros or in `tests/generic/`. A project may also replace the built-in
     ones this way.
-  - Tests get dbt's names (`not_null_orders_order_id`).
-- **Singular tests** are the `.sql` files in `tests/` (dbt's
+  - Tests get names from the test, the target and the arguments
+    (`not_null_orders_order_id`).
+- **Singular tests** are the `.sql` files in `tests/` (the
   `test-paths`).
 - **Configs**: `severity`, `warn_if`, `error_if`, `where`, `limit`,
   `fail_calc`, `enabled` and `tags`, set on the test, in `config:`, or for
@@ -222,7 +292,8 @@ castql ls -s "test_type:singular resource_type:test"
   and `castql build` both.
 - **Failures**: in `build`, a test that fails with severity `error` skips
   what is downstream of the models it tests. A warning does not.
-- **Results** are written to `target/run_results.json` in dbt's format.
+- **Results** are written to `target/run_results.json` (run results
+  schema v6).
   Test statuses are `pass`, `warn` and `fail`, with a failure count.
 
 ## Scripts: tables as files
@@ -362,7 +433,7 @@ than the ones it was compiled with.
     `env_var()` for it.
 - **Secrets stay out of `target/`.** The compiled SQL in
   `target/compiled/` and the errors castqlc prints show the values of
-  secret variables as `${NAME}`. Secret variables are dbt's
+  secret variables as `${NAME}`. Secret variables are
   `DBT_ENV_SECRET_…`, or names containing PASSWORD, SECRET, TOKEN,
   API_KEY, PRIVATE_KEY or PWD, or ending in `_PW` or `_PASS`. The plan in
   the generated C++ shows every `env_var()` value that way.
@@ -398,9 +469,11 @@ Compilation runs in stages, each in its own module:
    al., SIGMOD 2014, with a fixed split instead of morsels, to keep results
    deterministic).
 
-`src/dbt.rs` reads dbt projects (`dbt_project.yml`, profiles, YAML files,
-configs). `src/select.rs` implements dbt's selection syntax for the
-executor. `src/jinja.rs` renders templates (with
+`src/project_config.rs` reads the project format (`dbt_project.yml`,
+profiles, YAML files, configs). `src/select.rs` implements the selection
+syntax for the executor. `src/builtin_macros.rs` holds the builtin
+macros, `src/snapshot.rs` the snapshot SQL, and `src/artifacts.rs` writes
+`target/manifest.json`. `src/jinja.rs` renders templates (with
 [minijinja](https://github.com/mitsuhiko/minijinja)). `src/dml.rs` compiles scripts: each statement becomes a query that gives the
 table's new contents. `src/source.rs` resolves inputs (the place to add a
 new kind); `src/types.rs`, `src/parquet.rs`, `src/json.rs`, `src/xlsx.rs` and
@@ -418,12 +491,18 @@ takes about 0.2–1 s.
 cargo test                                   # unit tests, example projects
 pip install duckdb
 python3 tests/duckdb/run.py [-v] [-k name]   # conformance tests
-pip install dbt-duckdb                       # (dbt needs Python <= 3.13)
-python3 tests/dbt/run.py [-v] [-k project]   # dbt conformance tests
+python3 tests/compat/run.py --reference CMD [-v] [-k project]   # compatibility tests
 ```
-The dbt conformance tests run each project in `tests/dbt/` through
-dbt-duckdb (`dbt build`) and, unchanged, through castql, and compare every
-model's columns and rows.
+The compatibility tests are an optional check against a reference
+implementation of the project format, a separate tool that castql does
+not need or include. `--reference` (or `$CASTQL_REFERENCE`) names its
+command; without one, the tests are skipped. They run each project in
+`tests/compat/` through the reference (`build`) and, unchanged, through
+castql, and compare every model's and snapshot's columns and rows, and
+the test results. Each tool runs twice, with the files of a project's
+`second_run/` in its `data/` before the second run. For a project with a
+`packages.yml`, the reference tool installs the packages (`deps`, which
+may need the network) and castql reads the same folder.
 The conformance tests run the queries in `tests/duckdb/corpus/*.sql`
 through `castql` and through DuckDB and compare the results; 1096 of 1097
 agree. `CASTQL_THREADS=4 CASTQL_MIN_PART_BYTES=1` splits even tiny files across

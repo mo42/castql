@@ -1,0 +1,6 @@
+version: 2
+models:
+  - name: finance_daily
+    columns:
+      - name: day
+        data_tests: [unique, not_null]

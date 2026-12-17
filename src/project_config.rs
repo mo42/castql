@@ -1,8 +1,9 @@
-//! dbt projects: `dbt_project.yml`, `profiles.yml`, the YAML property files
-//! next to the models (sources, model configs) and dbt's config hierarchy.
+//! The project file format: `dbt_project.yml`, `profiles.yml`, the YAML
+//! property files next to the models (sources, model configs) and the
+//! config hierarchy.
 //!
-//! The goal is that dbt-duckdb projects run unchanged. YAML files are
-//! rendered with Jinja first (`env_var()`, `var()`), as in dbt.
+//! The goal is that existing DuckDB projects run unchanged. YAML files are
+//! rendered with Jinja first (`env_var()`, `var()`).
 
 use serde_json::{Map, Value as Json};
 use std::collections::BTreeMap;
@@ -12,13 +13,14 @@ pub const PROJECT_FILE: &str = "dbt_project.yml";
 
 /// `dbt_project.yml`.
 #[derive(Debug, Clone)]
-pub struct DbtProject {
+pub struct ProjectFile {
     pub name: String,
     pub profile: Option<String>,
     pub model_paths: Vec<PathBuf>,
     pub seed_paths: Vec<PathBuf>,
     pub macro_paths: Vec<PathBuf>,
     pub test_paths: Vec<PathBuf>,
+    pub snapshot_paths: Vec<PathBuf>,
     /// `vars:`, as written (global keys and project-scoped maps).
     pub vars: Map<String, Json>,
     /// The `models:` config tree.
@@ -27,9 +29,22 @@ pub struct DbtProject {
     pub seeds: Map<String, Json>,
     /// The `data_tests:` (or `tests:`) config tree.
     pub tests: Map<String, Json>,
+    /// The `snapshots:` config tree.
+    pub snapshots: Map<String, Json>,
+    /// Where packages are installed (`packages-install-path`).
+    pub packages_path: PathBuf,
+    /// `dispatch:`: the packages `adapter.dispatch` searches, by namespace.
+    pub dispatch: std::collections::BTreeMap<String, Vec<String>>,
 }
 
-/// The target of the profile: where a dbt-duckdb project's database is.
+/// An installed package.
+pub struct Package {
+    pub project: ProjectFile,
+    /// Its folder, relative to the root project.
+    pub dir: PathBuf,
+}
+
+/// The target of the profile: where the project's DuckDB database is.
 #[derive(Debug, Clone)]
 pub struct Target {
     pub name: String,
@@ -126,10 +141,12 @@ pub struct SourceTable {
     pub identifier: String,
     pub schema: String,
     pub database: Option<String>,
-    /// dbt-duckdb's `external_location`, formatted (`{name}`, `{identifier}`).
+    /// The source's `external_location`, formatted (`{name}`, `{identifier}`).
     pub external_location: Option<String>,
     /// The file that declares it.
     pub file: String,
+    /// That file's folders below the model path (in the fqn).
+    pub dirs: Vec<String>,
 }
 
 impl SourceTable {
@@ -138,7 +155,7 @@ impl SourceTable {
     pub fn relation(&self, target: &Target) -> (String, Option<String>) {
         if let Some(loc) = &self.external_location {
             // A table function such as read_csv(...) stays as it is; a
-            // path is quoted (as dbt-duckdb does).
+            // path is quoted.
             return if loc.contains('(') {
                 (loc.clone(), None)
             } else {
@@ -166,6 +183,21 @@ pub struct Properties {
     pub models: BTreeMap<String, Map<String, Json>>,
     /// The generic data tests (`tests:` / `data_tests:`) declared.
     pub tests: Vec<TestSpec>,
+    /// The snapshots declared in property files.
+    pub snapshots: BTreeMap<String, SnapshotSpec>,
+}
+
+/// A snapshot in a property file: a snapshot with `relation`, or
+/// the configs of a `{% snapshot %}` block.
+#[derive(Debug, Clone, Default)]
+pub struct SnapshotSpec {
+    /// What it snapshots: `ref('x')` or `source('s', 't')`.
+    pub relation: Option<String>,
+    pub config: Map<String, Json>,
+    /// The property file, relative to the root.
+    pub file: String,
+    /// Its folders below the snapshot (or model) path.
+    pub dirs: Vec<String>,
 }
 
 /// What a generic data test tests.
@@ -178,10 +210,10 @@ pub enum TestTarget {
 /// A generic data test from a property file.
 #[derive(Debug, Clone)]
 pub struct TestSpec {
-    /// The test node's name, as dbt makes it (`not_null_orders_order_id`).
+    /// The test node's name (`not_null_orders_order_id`).
     pub name: String,
-    /// The test, as `{% test name %}` defines it (`not_null`); a package
-    /// prefix (`dbt_utils.`) is dropped.
+    /// The test, as `{% test name %}` defines it (`not_null`), with its
+    /// package for a package's test (`my_package.not_constant`).
     pub test: String,
     pub target: TestTarget,
     pub column: Option<String>,
@@ -234,8 +266,8 @@ fn py_str(v: &Json) -> String {
     }
 }
 
-/// The name dbt gives a generic test (`synthesize_generic_test_names`):
-/// test, target and argument values. (dbt shortens it with an md5 hash from
+/// The name of a generic test: test, target and argument values.
+/// (It is shortened with an md5 hash from
 /// 64 characters on, but only for its file name.)
 pub fn test_name(test: &str, target: &TestTarget, args: &Map<String, Json>) -> String {
     let test = test.replace('.', "_");
@@ -326,10 +358,10 @@ fn parse_tests(
         if let Some(c) = &column {
             name_args.insert("column_name".into(), Json::from(c.clone()));
         }
-        let bare = test.rsplit('.').next().unwrap_or(&test).to_string();
         out.push(TestSpec {
             name: custom_name.unwrap_or_else(|| test_name(&test, target, &name_args)),
-            test: bare,
+            // `package.test` for a package's test.
+            test: test.clone(),
             target: target.clone(),
             column,
             args,
@@ -396,8 +428,8 @@ fn map(v: Option<&Json>) -> Map<String, Json> {
     }
 }
 
-impl DbtProject {
-    pub fn load(root: &Path, cli_vars: &Map<String, Json>) -> Result<DbtProject, String> {
+impl ProjectFile {
+    pub fn load(root: &Path, cli_vars: &Map<String, Json>) -> Result<ProjectFile, String> {
         let path = root.join(PROJECT_FILE);
         let text =
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -409,19 +441,131 @@ impl DbtProject {
             .and_then(|n| n.as_str())
             .ok_or(format!("{PROJECT_FILE}: `name` is missing"))?
             .to_string();
-        Ok(DbtProject {
+        Ok(ProjectFile {
             name,
             profile: y.get("profile").and_then(|p| p.as_str()).map(String::from),
-            // dbt before 1.0 called them source-paths and data-paths.
+            // Older projects call them source-paths and data-paths.
             model_paths: str_list(y.get("model-paths").or(y.get("source-paths")), &["models"]),
             seed_paths: str_list(y.get("seed-paths").or(y.get("data-paths")), &["seeds"]),
             macro_paths: str_list(y.get("macro-paths"), &["macros"]),
             test_paths: str_list(y.get("test-paths"), &["tests"]),
+            snapshot_paths: str_list(y.get("snapshot-paths"), &["snapshots"]),
             vars: map(y.get("vars")),
             models: map(y.get("models")),
             seeds: map(y.get("seeds")),
             tests: map(y.get("data_tests").or(y.get("tests"))),
+            snapshots: map(y.get("snapshots")),
+            packages_path: y
+                .get("packages-install-path")
+                .and_then(|p| p.as_str())
+                .map_or_else(|| PathBuf::from("dbt_packages"), PathBuf::from),
+            dispatch: y
+                .get("dispatch")
+                .and_then(|d| d.as_array())
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter_map(|e| {
+                            let ns = e.get("macro_namespace")?.as_str()?.to_string();
+                            Some((ns, str_list(e.get("search_order"), &[])))
+                        })
+                        .map(|(ns, order)| {
+                            let order = order
+                                .iter()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .collect();
+                            (ns, order)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
+    }
+
+    /// The installed packages. An error if packages.yml (or
+    /// dependencies.yml) lists packages and none are installed.
+    pub fn packages(
+        &self,
+        root: &Path,
+        cli_vars: &Map<String, Json>,
+    ) -> Result<Vec<Package>, String> {
+        let dir = root.join(&self.packages_path);
+        let mut out = vec![];
+        if dir.is_dir() {
+            let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
+                .map_err(|e| format!("{}: {e}", dir.display()))?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.join(PROJECT_FILE).is_file())
+                .collect();
+            entries.sort();
+            for p in entries {
+                let project =
+                    ProjectFile::load(&p, cli_vars).map_err(|e| format!("{}: {e}", p.display()))?;
+                if project.name == self.name {
+                    continue;
+                }
+                out.push(Package {
+                    project,
+                    dir: p.strip_prefix(root).unwrap_or(&p).to_path_buf(),
+                });
+            }
+        }
+        // Listed packages: `local:` ones are read where they are (unless
+        // installed); the others must be installed.
+        let mut remote = false;
+        for f in ["packages.yml", "dependencies.yml"] {
+            let Ok(text) = std::fs::read_to_string(root.join(f)) else {
+                continue;
+            };
+            let listed = yaml(&text, f)?;
+            let entries = listed.get("packages").and_then(Json::as_array);
+            for entry in entries.into_iter().flatten() {
+                let Some(local) = entry.get("local").and_then(Json::as_str) else {
+                    remote = true;
+                    continue;
+                };
+                let p = root.join(local);
+                let project =
+                    ProjectFile::load(&p, cli_vars).map_err(|e| format!("{}: {e}", p.display()))?;
+                if project.name == self.name || out.iter().any(|o| o.project.name == project.name) {
+                    continue;
+                }
+                out.push(Package {
+                    project,
+                    dir: PathBuf::from(local),
+                });
+            }
+        }
+        if out.is_empty() && remote {
+            return Err(format!(
+                "packages.yml lists packages, but none are installed in {}/: install them first",
+                self.packages_path.display()
+            ));
+        }
+        Ok(out)
+    }
+
+    /// The values of `var()` in an installed package's models: the
+    /// package's own vars, then this (root) project's global vars and those
+    /// it scopes to the package, then the command line's.
+    pub fn package_vars(
+        &self,
+        package: &ProjectFile,
+        cli: &Map<String, Json>,
+    ) -> Map<String, Json> {
+        let mut out = package.vars(&Map::new());
+        let is_scope =
+            |k: &String, v: &Json| v.is_object() && (k == &self.name || k == &package.name);
+        for (k, v) in &self.vars {
+            if !is_scope(k, v) {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(Json::Object(scoped)) = self.vars.get(&package.name) {
+            out.extend(scoped.clone());
+        }
+        out.extend(cli.clone());
+        out
     }
 
     /// The values of `var()` for this project's models: global vars, then
@@ -462,7 +606,7 @@ fn find_profiles(root: &Path, dir: Option<&Path>) -> Option<PathBuf> {
 /// DuckDB target named `dev`.
 pub fn load_target(
     root: &Path,
-    project: &DbtProject,
+    project: &ProjectFile,
     profiles_dir: Option<&Path>,
     target: Option<&str>,
     cli_vars: &Map<String, Json>,
@@ -537,7 +681,7 @@ fn collect_yaml(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
-/// Formats dbt-duckdb's `external_location` (Python `str.format` with
+/// Formats `external_location` (Python `str.format` with
 /// `name` and `identifier`).
 fn format_location(loc: &str, name: &str, identifier: &str) -> String {
     loc.replace("{name}", name)
@@ -545,7 +689,7 @@ fn format_location(loc: &str, name: &str, identifier: &str) -> String {
 }
 
 /// A setting of a source table, falling back to its source: `key` itself,
-/// else in `meta:`, else in `config:` (as dbt-duckdb reads
+/// else in `meta:`, else in `config:` (as for
 /// `external_location`).
 fn setting<'a>(table: &'a Json, source: &'a Json, key: &str) -> Option<&'a str> {
     for v in [table, source] {
@@ -563,20 +707,30 @@ fn setting<'a>(table: &'a Json, source: &'a Json, key: &str) -> Option<&'a str> 
 }
 
 /// Reads the YAML property files under the model paths.
+/// The property files of a project whose folder is `base` (the root
+/// project's, or an installed package's); paths in messages are relative
+/// to `root`.
 pub fn load_properties(
     root: &Path,
-    project: &DbtProject,
+    base: &Path,
+    project: &ProjectFile,
     target: &Target,
     cli_vars: &Map<String, Json>,
 ) -> Result<Properties, String> {
     let mut files = vec![];
-    for d in &project.model_paths {
-        let dir = root.join(d);
+    let paths: Vec<&PathBuf> = project
+        .model_paths
+        .iter()
+        .chain(&project.snapshot_paths)
+        .collect();
+    for d in &paths {
+        let dir = base.join(d);
         if dir.is_dir() {
             collect_yaml(&dir, &mut files)?;
         }
     }
     files.sort();
+    files.dedup();
     let vars = project.vars(cli_vars);
     let mut props = Properties::default();
     for f in files {
@@ -586,10 +740,9 @@ pub fn load_properties(
             .map_err(|e| format!("{rel}: {e}"))?;
         let y = yaml(&text, &rel)?;
         // Folders below the model path, for test fqns.
-        let dirs: Vec<String> = project
-            .model_paths
+        let dirs: Vec<String> = paths
             .iter()
-            .find_map(|d| f.strip_prefix(root.join(d)).ok())
+            .find_map(|d| f.strip_prefix(base.join(d)).ok())
             .and_then(|p| p.parent())
             .map(|p| p.iter().map(|c| c.to_string_lossy().into_owned()).collect())
             .unwrap_or_default();
@@ -649,6 +802,7 @@ pub fn load_properties(
                             .map(|l| format_location(l, tname, &identifier)),
                         identifier,
                         file: rel.clone(),
+                        dirs: dirs.clone(),
                     },
                 );
             }
@@ -678,6 +832,41 @@ pub fn load_properties(
                 &mut props.tests,
             )?;
         }
+        for s in y
+            .get("snapshots")
+            .and_then(|m| m.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let Some(name) = s.get("name").and_then(|n| n.as_str()) else {
+                return Err(format!("{rel}: a snapshot needs a `name`"));
+            };
+            let mut config = map(s.get("config"));
+            for k in ["tags", "meta", "docs"] {
+                if let Some(v) = s.get(k) {
+                    merge_config(&mut config, &Map::from_iter([(k.to_string(), v.clone())]));
+                }
+            }
+            if props.snapshots.contains_key(name) {
+                return Err(format!("{rel}: snapshot `{name}` is declared twice"));
+            }
+            props.snapshots.insert(
+                name.to_string(),
+                SnapshotSpec {
+                    relation: s.get("relation").and_then(|r| r.as_str()).map(String::from),
+                    config,
+                    file: rel.clone(),
+                    dirs: dirs.clone(),
+                },
+            );
+            parse_node_tests(
+                s,
+                &TestTarget::Model(name.to_string()),
+                &rel,
+                &dirs,
+                &mut props.tests,
+            )?;
+        }
     }
     Ok(props)
 }
@@ -692,7 +881,7 @@ const MAP_CONFIGS: [&str; 6] = [
     "settings",
 ];
 
-/// Merges `over` into `base`, as dbt does: `tags` add up, `meta` merges,
+/// Merges `over` into `base`: `tags` add up, `meta` merges,
 /// everything else is replaced.
 pub fn merge_config(base: &mut Map<String, Json>, over: &Map<String, Json>) {
     for (k, v) in over {
@@ -806,7 +995,7 @@ mod tests {
     }
 
     #[test]
-    fn test_names_like_dbt() {
+    fn generic_test_names() {
         let m = |s: &str| TestTarget::Model(s.into());
         let args = |j: Json| obj(j);
         assert_eq!(
@@ -849,17 +1038,21 @@ mod tests {
 
     #[test]
     fn vars_are_scoped() {
-        let p = DbtProject {
+        let p = ProjectFile {
             name: "shop".into(),
             profile: None,
             model_paths: vec![],
             seed_paths: vec![],
             macro_paths: vec![],
             test_paths: vec![],
+            snapshot_paths: vec![],
             vars: obj(serde_json::json!({"a": 1, "b": 1, "shop": {"b": 2}, "other": {"c": 3}})),
             models: Map::new(),
             seeds: Map::new(),
             tests: Map::new(),
+            snapshots: Map::new(),
+            packages_path: PathBuf::from("dbt_packages"),
+            dispatch: Default::default(),
         };
         let v = p.vars(&obj(serde_json::json!({"a": 9})));
         assert_eq!(
@@ -884,6 +1077,7 @@ mod tests {
             database: None,
             external_location: None,
             file: "models/x.yml".into(),
+            dirs: vec![],
         };
         assert_eq!(
             s.relation(&t),

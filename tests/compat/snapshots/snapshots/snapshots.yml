@@ -1,0 +1,21 @@
+snapshots:
+  - name: customers_check
+    relation: ref('stg_customers')
+    config:
+      unique_key: id
+      strategy: check
+      check_cols: [tier]
+      hard_deletes: new_record
+  - name: customers_keys
+    relation: ref('stg_customers')
+    config:
+      unique_key: [id, name]
+      strategy: timestamp
+      updated_at: updated_at
+      snapshot_meta_column_names:
+        dbt_valid_to: valid_until
+    columns:
+      - name: dbt_scd_id
+        data_tests:
+          - unique
+          - not_null

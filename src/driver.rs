@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub const OUT_DIR: &str = "target/out";
 
@@ -302,6 +302,9 @@ pub struct Generated {
     pub inlined: bool,
     /// The incremental program of this model (see `incremental_sql`).
     pub incremental_of: Option<String>,
+    /// Its template ran queries when compiled: it is compiled again when it
+    /// runs, after what it reads.
+    pub queried: bool,
 }
 
 /// The program that publishes results to a DuckDB database (see
@@ -347,6 +350,127 @@ pub enum Failure {
     Error(String),
     /// An upstream query failed.
     Skipped(String),
+    /// Compiled when it runs: its template queries what is not built yet
+    /// (or is downstream of such a query).
+    Deferred(String),
+}
+
+impl Failure {
+    /// Whether it stops the compilation from succeeding (a deferred query
+    /// is compiled later, by `castql`).
+    pub fn is_error(&self) -> bool {
+        !matches!(self, Failure::Deferred(_))
+    }
+}
+
+/// What a query that `deps` reads failing (or being deferred) makes of it.
+fn upstream_failure(
+    failures: &Failures,
+    deps: &std::collections::BTreeSet<String>,
+) -> Option<Failure> {
+    let d = deps.iter().find(|d| failures.contains_key(*d))?;
+    Some(match &failures[d] {
+        Failure::Deferred(_) => {
+            Failure::Deferred(format!("it reads `{d}`, which is compiled when it runs"))
+        }
+        _ => Failure::Skipped(d.clone()),
+    })
+}
+
+/// Dependencies are what parsing found: a ref only reached when
+/// executing is an error.
+fn undeclared_refs(project: &Project, model: &Model, refs: &[String]) -> Result<(), String> {
+    for x in refs {
+        if let Some((k, _)) = crate::project::lookup(&project.models, x) {
+            if !model.deps.contains(k) {
+                return Err(format!(
+                    "ref('{x}') is only reached when executing: declare it with \
+                     `-- depends_on: {{{{ ref('{x}') }}}}`"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs the queries templates run when compiled (`run_query`,
+/// `statement`): in an in-memory DuckDB database where the target's
+/// databases are attached, and seeds and the outputs queries have written
+/// so far are views named after them.
+///
+/// Views and ephemeral models (inlined: they have no output) are added as
+/// views of their compiled SQL through the returned list, as they compile.
+pub fn query_runner(project: &Project) -> (crate::jinja::QueryRunner, Arc<Mutex<Vec<String>>>) {
+    let root = project.root.clone();
+    let mut setup = vec![format!(
+        "SET file_search_path = {}",
+        sql_lit(&root.to_string_lossy())
+    )];
+    if let Ok(dbs) = project.target.databases() {
+        for a in dbs
+            .iter()
+            .filter(|a| a.kind == crate::source::AttachKind::Duckdb)
+        {
+            if root.join(&a.target).is_file() {
+                setup.push(format!(
+                    "ATTACH {} AS {} (READ_ONLY)",
+                    sql_lit(&root.join(&a.target).to_string_lossy()),
+                    crate::duckdb::quote_ident(&a.alias)
+                ));
+            }
+        }
+    }
+    for (name, path) in &project.seeds {
+        setup.push(format!(
+            "CREATE VIEW {} AS SELECT * FROM read_csv({}, header = true)",
+            crate::duckdb::quote_ident(name),
+            sql_lit(&root.join(path).to_string_lossy())
+        ));
+    }
+    for name in project.models.keys() {
+        let Some((out, format)) = project.output(name) else {
+            continue;
+        };
+        let file = root.join(&out);
+        if !file.is_file() || project.models[name].test.is_some() {
+            continue;
+        }
+        let read = if format == crate::source::Format::Parquet {
+            "read_parquet"
+        } else {
+            "read_csv"
+        };
+        setup.push(format!(
+            "CREATE VIEW {} AS SELECT * FROM {read}({})",
+            crate::duckdb::quote_ident(name),
+            sql_lit(&file.to_string_lossy())
+        ));
+    }
+    let session: Mutex<Option<crate::duckdb::Session>> = Mutex::new(None);
+    let views: Arc<Mutex<Vec<String>>> = Arc::default();
+    let pending = views.clone();
+    let runner = Arc::new(move |sql: &str| {
+        let mut s = session.lock().unwrap();
+        if s.is_none() {
+            let new = crate::duckdb::Session::memory()?;
+            for stmt in &setup {
+                // A file that cannot be read is a relation that does not
+                // exist (yet).
+                let _ = new.execute(stmt);
+            }
+            *s = Some(new);
+        }
+        let s = s.as_ref().unwrap();
+        for v in pending.lock().unwrap().drain(..) {
+            let _ = s.execute(&v);
+        }
+        s.table(sql)
+    });
+    (runner, views)
+}
+
+fn sql_lit(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
 }
 
 pub type Failures = BTreeMap<String, Failure>;
@@ -368,10 +492,14 @@ pub fn generate(project: &Project, order: &[String]) -> Result<(Vec<Generated>, 
     let mut attaches: BTreeMap<String, Vec<crate::source::Attach>> = BTreeMap::new();
     // Outputs not at `OUT_DIR/<name>.parquet`.
     let mut model_files: BTreeMap<String, (String, crate::source::Format)> = BTreeMap::new();
+    // The queries whose templates ran queries.
+    let mut queried = std::collections::BTreeSet::new();
+    let (runner, inlined_views) = query_runner(project);
+    project.renderer.set_runner(runner);
     for name in &full {
         let model = &project.models[name];
-        if let Some(d) = model.deps.iter().find(|d| failures.contains_key(*d)) {
-            failures.insert(name.clone(), Failure::Skipped(d.clone()));
+        if let Some(f) = upstream_failure(&failures, &model.deps) {
+            failures.insert(name.clone(), f);
             continue;
         }
         if let Some(e) = project.materialization_error(name) {
@@ -382,8 +510,32 @@ pub fn generate(project: &Project, order: &[String]) -> Result<(Vec<Generated>, 
             continue;
         }
         let mode = crate::jinja::Mode::Compile;
-        let rerendered = match render(project, name, model, &schemas, mode) {
-            Ok(m) => m,
+        // (Cleared first: a model without a template renders nothing.)
+        crate::jinja::take_render_effects();
+        let rendered = render(project, name, model, &schemas, mode);
+        let (missing, refs) = crate::jinja::take_render_effects();
+        if let Err(e) = undeclared_refs(project, model, &refs) {
+            failures.insert(
+                name.clone(),
+                Failure::Error(format!("{}: {e}", model.path.display())),
+            );
+            continue;
+        }
+        // A query on what is not built yet: compiled when it runs.
+        if let Some(what) = missing {
+            failures.insert(
+                name.clone(),
+                Failure::Deferred(format!("{}: it queries {what}", model.path.display())),
+            );
+            continue;
+        }
+        let rerendered = match rendered {
+            Ok((m, q)) => {
+                if q {
+                    queried.insert(name.clone());
+                }
+                m
+            }
             Err(e) => {
                 failures.insert(
                     name.clone(),
@@ -393,6 +545,27 @@ pub fn generate(project: &Project, order: &[String]) -> Result<(Vec<Generated>, 
             }
         };
         let model = rerendered.as_ref().unwrap_or(model);
+        // A snapshot's first run: its query's rows with the snapshot's
+        // columns.
+        let wrapped;
+        let model = if project.materialization(name) == Ok(Materialized::Snapshot) {
+            let snap = crate::snapshot::Snapshot::from_config(&model.config);
+            match snap.and_then(|s| with_sql(model, s.first_sql(&model.sql))) {
+                Ok(m) => {
+                    wrapped = m;
+                    &wrapped
+                }
+                Err(e) => {
+                    failures.insert(
+                        name.clone(),
+                        Failure::Error(format!("{}: {e}", model.path.display())),
+                    );
+                    continue;
+                }
+            }
+        } else {
+            model
+        };
         let mut attach = model.attach.clone();
         for d in model.deps.iter().filter(|d| inline.contains_key(*d)) {
             for a in &attaches[d] {
@@ -431,6 +604,11 @@ pub fn generate(project: &Project, order: &[String]) -> Result<(Vec<Generated>, 
         tables.extend(compiled.tables);
         let inlined = project.is_inlined(name);
         if inlined {
+            inlined_views.lock().unwrap().push(format!(
+                "CREATE OR REPLACE VIEW {} AS {}",
+                crate::duckdb::quote_ident(name),
+                model.sql
+            ));
             inline.insert(name.clone(), model.query.clone().unwrap());
         } else if let Some((path, format)) = project.output(name) {
             if path != format!("{OUT_DIR}/{name}.parquet") {
@@ -439,7 +617,10 @@ pub fn generate(project: &Project, order: &[String]) -> Result<(Vec<Generated>, 
         }
         // An incremental model's second program: the rows the model selects
         // when `is_incremental()`, merged into its previous output.
-        let incremental = if project.materialization(name) == Ok(Materialized::Incremental) {
+        let incremental = if matches!(
+            project.materialization(name),
+            Ok(Materialized::Incremental | Materialized::Snapshot)
+        ) {
             let cat = Catalog {
                 root: &project.root,
                 models: &schemas,
@@ -474,11 +655,41 @@ pub fn generate(project: &Project, order: &[String]) -> Result<(Vec<Generated>, 
                 plan: compiled.plan,
                 inlined,
                 incremental_of: None,
+                queried: queried.contains(name),
             });
             out.extend(incremental);
         }
     }
     Ok((out, failures))
+}
+
+/// The model with other SQL (a snapshot's, around its query).
+fn with_sql(model: &Model, sql: String) -> Result<Model, String> {
+    let parsed = crate::project::parse_model_attach(&sql).map_err(|e| format!("{e}\n{sql}"))?;
+    let mut attach = parsed.attach;
+    for a in &model.attach {
+        if !attach
+            .iter()
+            .any(|b| b.alias.eq_ignore_ascii_case(&a.alias))
+        {
+            attach.push(a.clone());
+        }
+    }
+    Ok(Model {
+        path: model.path.clone(),
+        query: parsed.query,
+        script: parsed.script,
+        attach,
+        deps: model.deps.clone(),
+        template: model.template.clone(),
+        sql,
+        config: model.config.clone(),
+        fqn: model.fqn.clone(),
+        sources: model.sources.clone(),
+        seed_refs: model.seed_refs.clone(),
+        test: None,
+        parse_error: None,
+    })
 }
 
 /// The program of an incremental model's runs on top of its previous
@@ -490,11 +701,28 @@ fn incremental_program(
     schemas: &BTreeMap<String, Schema>,
     cat: &Catalog,
 ) -> Result<Generated, String> {
-    let mode = crate::jinja::Mode::Incremental;
-    let rendered = render(project, name, model, schemas, mode)?;
+    let snapshot = project.materialization(name) == Ok(Materialized::Snapshot);
+    // A snapshot's query is the same on every run.
+    let mode = if snapshot {
+        crate::jinja::Mode::Compile
+    } else {
+        crate::jinja::Mode::Incremental
+    };
+    let (rendered, _) = render(project, name, model, schemas, mode)?;
     let new = rendered.as_ref().unwrap_or(model);
-    let cols: Vec<String> = schemas[name].cols.iter().map(|c| c.name.clone()).collect();
-    let sql = incremental_sql(name, &new.sql, &cols, &model.config)?;
+    let sql = if snapshot {
+        let target: Vec<(String, String)> = (schemas[name].cols.iter())
+            .map(|c| (c.name.clone(), c.ty.base.sql_name()))
+            .collect();
+        crate::snapshot::Snapshot::from_config(&model.config)?.merge_sql(
+            &crate::duckdb::quote_ident(name),
+            &new.sql,
+            &target,
+        )
+    } else {
+        let cols: Vec<String> = schemas[name].cols.iter().map(|c| c.name.clone()).collect();
+        incremental_sql(name, &new.sql, &cols, &model.config)?
+    };
     let mut parsed = crate::project::parse_model_attach(&sql).map_err(|e| format!("{e}\n{sql}"))?;
     for a in &cat.attach.to_vec() {
         if !parsed
@@ -521,6 +749,7 @@ fn incremental_program(
         config: model.config.clone(),
         fqn: model.fqn.clone(),
         sources: model.sources.clone(),
+        seed_refs: model.seed_refs.clone(),
         test: None,
         parse_error: None,
     };
@@ -549,6 +778,7 @@ fn incremental_program(
         plan: compiled.plan,
         inlined: false,
         incremental_of: Some(name.to_string()),
+        queried: false,
     })
 }
 
@@ -560,7 +790,7 @@ fn describe_cols(cols: &[(&String, crate::types::Ty)]) -> String {
     parts.join(", ")
 }
 
-/// The SQL of an incremental run, as dbt-duckdb's strategies write it: the
+/// The SQL of an incremental run: the
 /// previous output (`"<name>"`), less the rows the new ones replace, then
 /// the new rows (`new`, the model rendered with `is_incremental()`).
 fn incremental_sql(
@@ -655,9 +885,9 @@ fn render(
     model: &Model,
     schemas: &BTreeMap<String, Schema>,
     mode: crate::jinja::Mode,
-) -> Result<Option<Model>, String> {
+) -> Result<(Option<Model>, bool), String> {
     let Some(template) = &model.template else {
-        return Ok(None);
+        return Ok((None, false));
     };
     let columns = model
         .deps
@@ -667,7 +897,7 @@ fn render(
             let cols = s
                 .cols
                 .iter()
-                .map(|c| (c.name.clone(), c.ty.sql_name()))
+                .map(|c| (c.name.clone(), c.ty.base.sql_name()))
                 .collect();
             Some((d.clone(), cols))
         })
@@ -679,20 +909,12 @@ fn render(
         mode,
         columns,
         &model.config,
+        Some(project.package_of(&model.path).0),
     )?;
-    // As in dbt, dependencies are what parsing found.
-    for x in &r.capture.refs {
-        if let Some((k, _)) = crate::project::lookup(&project.models, x) {
-            if !model.deps.contains(k) {
-                return Err(format!(
-                    "ref('{x}') is only reached when executing: declare it with \
-                     `-- depends_on: {{{{ ref('{x}') }}}}`"
-                ));
-            }
-        }
-    }
+    undeclared_refs(project, model, &r.capture.refs)?;
+    let queried = r.capture.queried;
     if r.sql == model.sql && model.parse_error.is_none() {
-        return Ok(None);
+        return Ok((None, queried));
     }
     let mut p = crate::project::parse_model_attach(&r.sql)?;
     // The databases of its sources, attached when the project loaded.
@@ -705,20 +927,24 @@ fn render(
             p.attach.push(a.clone());
         }
     }
-    Ok(Some(Model {
-        path: model.path.clone(),
-        query: p.query,
-        script: p.script,
-        attach: p.attach,
-        fqn: model.fqn.clone(),
-        sources: model.sources.clone(),
-        deps: model.deps.clone(),
-        template: model.template.clone(),
-        sql: r.sql,
-        config: model.config.clone(),
-        parse_error: None,
-        test: model.test.clone(),
-    }))
+    Ok((
+        Some(Model {
+            path: model.path.clone(),
+            query: p.query,
+            script: p.script,
+            attach: p.attach,
+            fqn: model.fqn.clone(),
+            sources: model.sources.clone(),
+            seed_refs: model.seed_refs.clone(),
+            deps: model.deps.clone(),
+            template: model.template.clone(),
+            sql: r.sql,
+            config: model.config.clone(),
+            parse_error: None,
+            test: model.test.clone(),
+        }),
+        queried,
+    ))
 }
 
 pub fn target_dir(project: &Project, sub: &str) -> PathBuf {
@@ -747,6 +973,7 @@ pub struct GenInfo {
     pub schema: Schema,
     pub sql: String,
     pub has_query: bool,
+    pub queried: bool,
 }
 
 /// `build`, also returning the result schema and the SQL of the queries
@@ -765,6 +992,7 @@ pub fn build_with_schemas(
                 schema: g.schema.clone(),
                 sql: g.sql.clone(),
                 has_query: g.has_query,
+                queried: g.queried,
             };
             (g.name.clone(), info)
         })
@@ -792,6 +1020,7 @@ pub fn build_with_schemas(
             plan: String::new(),
             inlined: false,
             incremental_of: None,
+            queried: false,
         });
     }
     let rt = prepare_runtime(project, opts)?;
@@ -850,12 +1079,8 @@ pub fn build_with_schemas(
     // Queries downstream of a C++ compile failure can't run either.
     for name in order {
         if !failures.contains_key(name) {
-            if let Some(d) = project.models[name]
-                .deps
-                .iter()
-                .find(|d| failures.contains_key(*d))
-            {
-                failures.insert(name.clone(), Failure::Skipped(d.clone()));
+            if let Some(f) = upstream_failure(&failures, &project.models[name].deps) {
+                failures.insert(name.clone(), f);
                 built.retain(|b| &b.name != name);
             }
         }
@@ -933,6 +1158,7 @@ pub fn compile_project(
             .into_owned()
     };
     let mut manifest = Manifest::new();
+    let mut compiled_sql: BTreeMap<String, String> = BTreeMap::new();
     for name in &order {
         let model = &project.models[name];
         let info = schemas.get(name);
@@ -958,13 +1184,16 @@ pub fn compile_project(
             _ => "csv".to_string(),
         });
         let output = output.map(|(o, _)| o);
-        // The SQL compiled, as dbt writes it to target/compiled/.
+        // The SQL compiled, written to target/compiled/.
         if let Some(GenInfo { sql, .. }) = info {
+            compiled_sql.insert(name.clone(), crate::jinja::scrub_secrets(sql));
+            // target/compiled/<project or package>/<file in it>.
             let mut path = target_dir(project, "compiled");
-            if project.is_dbt {
-                path.push(&project.name);
+            let (package, file) = project.package_of(&model.path);
+            if project.has_project_file {
+                path.push(package);
             }
-            path.push(&model.path);
+            path.push(file);
             let written = path
                 .parent()
                 .map_or(Ok(()), std::fs::create_dir_all)
@@ -986,13 +1215,21 @@ pub fn compile_project(
         let (error, skipped) = match failures.get(name) {
             Some(Failure::Error(e)) => (Some(crate::jinja::scrub_secrets(e)), None),
             Some(Failure::Skipped(d)) => (None, Some(d.clone())),
+            Some(Failure::Deferred(_)) => (None, None),
             None => (None, None),
         };
+        let deferred = match failures.get(name) {
+            Some(Failure::Deferred(why)) => Some(crate::jinja::scrub_secrets(why)),
+            _ => None,
+        };
+        let compile_at_run = deferred.is_some() || info.is_some_and(|i| i.queried);
         manifest.nodes.insert(
             name.clone(),
             Node {
                 kind: if model.test.is_some() {
                     NodeKind::Test
+                } else if project.materialization(name) == Ok(Materialized::Snapshot) {
+                    NodeKind::Snapshot
                 } else {
                     NodeKind::Model
                 },
@@ -1001,7 +1238,7 @@ pub fn compile_project(
                 tags: model
                     .config
                     .get("tags")
-                    .map(crate::dbt::tag_list)
+                    .map(crate::project_config::tag_list)
                     .unwrap_or_default(),
                 deps: model.deps.iter().cloned().collect(),
                 sources: model.sources.clone(),
@@ -1012,6 +1249,8 @@ pub fn compile_project(
                     .map(|b| rel(&b.bin)),
                 materialized,
                 inlined,
+                compile_at_run,
+                deferred,
                 format,
                 output,
                 writes: project
@@ -1037,5 +1276,13 @@ pub fn compile_project(
         })
     });
     manifest.save(&project.root)?;
+    if project.has_project_file {
+        crate::artifacts::write(
+            project,
+            &manifest,
+            &compiled_sql,
+            project.renderer.invocation_id(),
+        )?;
+    }
     Ok((manifest, built, failures))
 }

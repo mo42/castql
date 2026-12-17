@@ -1,0 +1,7 @@
+name: snaps
+version: "1.0.0"
+profile: snaps
+
+models:
+  snaps:
+    +materialized: table

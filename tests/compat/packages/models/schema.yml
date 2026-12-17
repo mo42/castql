@@ -1,0 +1,6 @@
+version: 2
+models:
+  - name: report
+    columns:
+      - name: day
+        data_tests: [unique]

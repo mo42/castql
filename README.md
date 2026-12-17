@@ -24,7 +24,8 @@ There are two programs. `castqlc` compiles a project into native programs
 and writes `target/castql_manifest.json`. `castql` runs them from the manifest,
 and calls `castqlc` first when it is installed. A compiled `target/`
 directory therefore also runs on machines without a compiler
-(`castql run --no-compile`). Queries are selected with dbt's syntax.
+(`castql run --no-compile`). Queries are selected with node selectors
+(`-s tag:daily+`).
 A project holds input files in `seeds/` and queries in `queries/*.sql`, one
 per file, named by the file. A query reads seeds and other queries by name
 (`FROM orders`), or files by path (`FROM 'data/events.parquet'`):
@@ -34,14 +35,16 @@ SELECT c.country, sum(o.amount) AS revenue
 FROM orders o JOIN customers c ON c.id = o.customer_id
 GROUP BY ALL
 ```
-Query files are Jinja templates, as in dbt: `{{ ref('orders') }}`, macros,
-`var()`, `config()`. A folder with a `dbt_project.yml` is read as a dbt
-project (sources, configs, profiles, data tests, materializations including
-incremental models), with the goal that dbt-duckdb projects run unchanged.
+Query files are Jinja templates: `{{ ref('orders') }}`, macros, `var()`,
+`config()`. A folder with a `dbt_project.yml` is read in that project
+format (sources, configs, profiles, data tests, materializations including
+incremental models, snapshots, packages with their macros, tests and
+models, `run_query`), with the goal that existing DuckDB projects in that
+format run unchanged.
 Views and ephemeral models are compiled into the models that read them, and
 results are published to the profile's DuckDB database. `castql build` runs models and their
-tests. `tests/dbt/` compares castql's models and test results with
-dbt-duckdb's.
+tests. `tests/compat/` compares castql's models and test results with
+those of a reference implementation of the format, when one is given.
 Results go to `target/out/`, and the programs in `target/bin/` also run on
 their own. A query file may also write tables with `CREATE TABLE`, `INSERT`,
 `UPDATE` and `DELETE`; a table is a file. See the

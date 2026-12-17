@@ -1,4 +1,4 @@
-//! dbt's node selection syntax, over the manifest.
+//! The node selection syntax (`-s`, `--exclude`), over the manifest.
 //!
 //! - Arguments are unions; within one, space-separated items are unions too,
 //!   and comma-separated parts intersect: `-s "tag:a,staging other"`.
@@ -135,6 +135,7 @@ fn matches(name: &str, node: &Node, method: &str, value: &str) -> Result<bool, S
         "resource_type" => match node.kind {
             NodeKind::Model => glob(value, "model"),
             NodeKind::Test => glob(value, "test"),
+            NodeKind::Snapshot => glob(value, "snapshot"),
         },
         "test_name" => node
             .test
@@ -248,7 +249,7 @@ impl Graph<'_> {
 }
 
 /// The nodes selected by `select` (all when empty) minus those `exclude`
-/// selects. As in dbt, selecting a node does not select its upstream.
+/// selects. Selecting a node does not select its upstream.
 pub fn select(
     m: &Manifest,
     select: &[String],
@@ -316,6 +317,8 @@ mod tests {
             bin_incremental: None,
             materialized: "table".into(),
             inlined: false,
+            compile_at_run: false,
+            deferred: None,
             format: None,
             output: None,
             writes: vec![],

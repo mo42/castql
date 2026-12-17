@@ -12,7 +12,7 @@ pub const MANIFEST_PATH: &str = "target/castql_manifest.json";
 /// Bumped when the format changes incompatibly.
 pub const FORMAT_VERSION: u32 = 2;
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Manifest {
     pub format_version: u32,
     /// The castql version that wrote it.
@@ -20,7 +20,7 @@ pub struct Manifest {
     /// Nodes by name.
     pub nodes: BTreeMap<String, Node>,
     /// The DuckDB database the models' results are copied into after a run
-    /// (a dbt-duckdb profile's `path`).
+    /// (a DuckDB profile's `path`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish: Option<Publish>,
 }
@@ -42,6 +42,8 @@ pub enum NodeKind {
     Model,
     /// A data test: its program writes the failing rows.
     Test,
+    /// A snapshot: built with `castql snapshot` (and `build`).
+    Snapshot,
 }
 
 /// How a test's result is judged.
@@ -59,11 +61,17 @@ pub struct TestInfo {
     pub counted: bool,
     /// The generic test (`not_null`), or `singular`.
     pub test_name: String,
+    /// The package defining the generic test, if not the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
     /// The model (or `source.table`) a generic test is declared on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attached: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub column: Option<String>,
+    /// The generic test's arguments (`values`, `to`, `field`).
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub args: serde_json::Map<String, serde_json::Value>,
 }
 
 impl TestInfo {
@@ -102,7 +110,7 @@ pub struct Node {
     pub kind: NodeKind,
     /// The source file.
     pub path: String,
-    /// dbt's fully qualified name: `[project, folders…, name]`.
+    /// The fully qualified name: `[project, folders…, name]`.
     #[serde(default)]
     pub fqn: Vec<String>,
     /// Its tags (from `config`).
@@ -120,13 +128,22 @@ pub struct Node {
     /// output (the other runs use `bin`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bin_incremental: Option<String>,
-    /// dbt's materialization: table, view, ephemeral, incremental, external.
+    /// The materialization: table, view, ephemeral, incremental, external,
+    /// snapshot.
     #[serde(default = "table")]
     pub materialized: String,
     /// Inlined into the models that read it (a view or ephemeral model): it
     /// has no program and no output.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inlined: bool,
+    /// Its template runs queries when compiled (`run_query`): castql
+    /// compiles it again just before running it, after what it reads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compile_at_run: bool,
+    /// Why it could not be compiled yet (its template queries what is not
+    /// built yet): castql compiles it when it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<String>,
     /// The output's format: csv or parquet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,

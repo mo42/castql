@@ -373,8 +373,8 @@ fn jinja_templates() {
 }
 
 #[test]
-fn dbt_project_layout() {
-    let dir = std::env::temp_dir().join(format!("castql-dbt-{}", std::process::id()));
+fn project_file_layout() {
+    let dir = std::env::temp_dir().join(format!("castql-layout-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     for d in ["models/staging", "models/marts", "seeds", "data", "macros"] {
         std::fs::create_dir_all(dir.join(d)).unwrap();
@@ -433,6 +433,26 @@ fn dbt_project_layout() {
         .is_file());
     let manifest = std::fs::read_to_string(dir.join("target/castql_manifest.json")).unwrap();
     assert!(manifest.contains("\"daily\"") && !manifest.contains("\"off\""));
+    // target/manifest.json, for the tools that read it: the lineage.
+    let artifact: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("target/manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        artifact["parent_map"]["model.demo.totals"],
+        serde_json::json!(["model.demo.stg_events", "seed.demo.people"])
+    );
+    assert_eq!(
+        artifact["child_map"]["source.demo.raw.events"],
+        serde_json::json!(["model.demo.stg_events"])
+    );
+    assert_eq!(
+        artifact["sources"]["source.demo.raw.events"]["fqn"],
+        serde_json::json!(["demo", "staging", "raw", "events"])
+    );
+    assert_eq!(
+        artifact["nodes"]["model.demo.totals"]["config"]["tags"],
+        serde_json::json!(["daily"])
+    );
     // Selecting the mart alone uses the staging model's earlier output.
     let out = castql(&["run", "-s", "totals"]);
     assert!(out.status.success());
@@ -647,4 +667,133 @@ fn changed_parquet_types_are_caught() {
         err.contains("target/out/a.parquet: column 'id' is no longer"),
         "{err}"
     );
+}
+
+/// `run_query` on a model built in the same run: castqlc defers the query
+/// (its template needs the model's rows), castql compiles it when it runs,
+/// and again on later runs, after what it reads has been rebuilt.
+#[test]
+fn run_query_compiles_when_it_runs() {
+    if !castql::libduckdb_available() {
+        eprintln!("skipped: libduckdb is not installed");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("castql-rq-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    let write = |p: &str, s: &str| std::fs::write(dir.join(p), s).unwrap();
+    write(
+        "dbt_project.yml",
+        "name: rq\nmodels:\n  rq:\n    +materialized: table\n",
+    );
+    write("data/sales.csv", "region,amount\neast,1\nwest,2\neast,3\n");
+    write(
+        "models/regions.sql",
+        "select distinct region from 'data/sales.csv'",
+    );
+    write(
+        "models/by_region.sql",
+        "-- depends_on: {{ ref('regions') }}\n\
+         {{ config(materialized='external', location='exports/by_region.csv') }}\n\
+         {% set regions = run_query('select region from ' ~ ref('regions') ~ ' order by 1').columns[0].values() if execute else [] %}\n\
+         select {% for r in regions %}sum(case when region = '{{ r }}' then amount else 0 end) as {{ r }}, {% endfor %}count(*) as n\n\
+         from 'data/sales.csv'",
+    );
+    let run = |exe: &str, args: &[&str]| {
+        let out = Command::new(exe)
+            .args(args)
+            .arg("-p")
+            .arg(&dir)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{text}");
+        text
+    };
+    let castqlc = env!("CARGO_BIN_EXE_castqlc");
+    let castql = env!("CARGO_BIN_EXE_castql");
+    let text = run(castqlc, &["compile", "--portable"]);
+    assert!(text.contains("DEFER by_region"), "{text}");
+    run(castql, &["run", "--portable"]);
+    let read = |p: &str| std::fs::read_to_string(dir.join(p)).unwrap();
+    assert_eq!(read("exports/by_region.csv"), "east,west,n\n4,2,3\n");
+    // A new region: compiled again once `regions` has it.
+    write(
+        "data/sales.csv",
+        "region,amount\neast,1\nwest,2\neast,3\nnorth,5\n",
+    );
+    run(castql, &["run", "--portable"]);
+    assert_eq!(
+        read("exports/by_region.csv"),
+        "east,north,west,n\n4,5,2,4\n"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A local package: its models, seeds, macros and tests are built with the
+/// root project's, under the root's configs and vars for the package.
+#[test]
+fn package_models_build() {
+    let dir = std::env::temp_dir().join(format!("castql-pkg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for d in ["models", "lib/models", "lib/macros", "lib/seeds"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    let write = |p: &str, s: &str| std::fs::write(dir.join(p), s).unwrap();
+    write(
+        "dbt_project.yml",
+        "name: app\nvars:\n  lib:\n    factor: 3\nmodels:\n  lib:\n    broken:\n      +enabled: false\n",
+    );
+    write("packages.yml", "packages:\n  - local: lib\n");
+    write(
+        "models/top.sql",
+        "select sum(scaled) as total from {{ ref('lib', 'scaled') }}",
+    );
+    write("lib/dbt_project.yml", "name: lib\nvars:\n  factor: 1\n");
+    write("lib/seeds/nums.csv", "n\n1\n2\n3\n");
+    write(
+        "lib/macros/times.sql",
+        "{% macro times(x) %}{{ x }} * {{ var('factor') }}{% endmacro %}",
+    );
+    write(
+        "lib/models/scaled.sql",
+        "select n, {{ lib.times('n') }} as scaled from {{ ref('nums') }}",
+    );
+    write(
+        "lib/models/broken.sql",
+        "select * from {{ ref('missing') }}",
+    );
+    write(
+        "lib/models/schema.yml",
+        "version: 2\nmodels:\n  - name: scaled\n    columns:\n      - name: n\n        data_tests: [unique]\n",
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_castql"))
+        .args(["build", "--portable", "-p"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("PASS  unique_scaled_n"), "{stdout}");
+    let total = std::fs::read_to_string(dir.join("target/out/top.csv")).unwrap();
+    assert_eq!(total, "total\n18\n");
+    let artifact: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("target/manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        artifact["parent_map"]["model.app.top"],
+        serde_json::json!(["model.lib.scaled"])
+    );
+    assert_eq!(artifact["nodes"]["model.lib.scaled"]["package_name"], "lib");
+    assert!(dir.join("target/compiled/lib/models/scaled.sql").is_file());
+    std::fs::remove_dir_all(&dir).unwrap();
 }

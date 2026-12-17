@@ -15,6 +15,7 @@ USAGE:
 COMMANDS:
     run      Run the selected queries (models) in dependency order
     test     Run the data tests of the selection
+    snapshot Run the selected snapshots (their rows' history)
     build    Run models and their tests; a failing test skips what is
              downstream of the model it tests
     ls       List the selected nodes in execution order
@@ -23,7 +24,7 @@ COMMANDS:
     to castql, else on PATH), unless --no-compile is given. The commands
     compile, graph, render, explain, emit and clean are passed on to castqlc.
 
-SELECTORS (as in dbt; without any, every query is selected):
+SELECTORS (without any, every query is selected):
     name         the query; a folder (staging, or shop.staging); a path
                  (models/staging, models/x.sql); `*` and `?` match
     tag:t  path:p  file:f  fqn:f  package:p  config.<key>:v  source:s+
@@ -43,7 +44,7 @@ OPTIONS:
     -j, --jobs <N>          Parallel jobs (default: CPU count; also --threads)
         -f, --full-refresh  Rebuild incremental models from scratch
         --no-publish        Do not copy the results into the profile's DuckDB
-                            database (dbt-duckdb's `path`)
+                            database (the DuckDB profile's `path`)
         --no-compile        Run target/castql_manifest.json as it is
         --vars <YAML>, -t/--target <NAME>, --profiles-dir <DIR>,
         --cxx <PATH>, --portable, --dynamic
@@ -184,8 +185,27 @@ fn compile(cli: &Cli, root: &Path) -> Result<(), String> {
     }
 }
 
+/// Compiles the project again, for the nodes whose templates query what has
+/// just run (see exec.rs), and returns the new manifest.
+fn recompile(root: &Path, compiler_args: &[String]) -> Result<Manifest, String> {
+    let castqlc = find_castqlc().ok_or("castqlc is not installed")?;
+    let out = Command::new(&castqlc)
+        .args(["compile", "--quiet", "-p"])
+        .arg(root)
+        .args(compiler_args)
+        .output()
+        .map_err(|e| format!("cannot run {}: {e}", castqlc.display()))?;
+    match out.status.code() {
+        Some(0) | Some(1) => Manifest::load(root),
+        _ => Err(format!(
+            "compiling again failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+    }
+}
+
 fn run(cli: &Cli) -> Result<(), String> {
-    if !["run", "test", "build", "ls"].contains(&cli.command.as_str()) {
+    if !["run", "test", "snapshot", "build", "ls"].contains(&cli.command.as_str()) {
         return Err(format!("unknown command `{}`", cli.command));
     }
     let root = cli
@@ -200,7 +220,8 @@ fn run(cli: &Cli) -> Result<(), String> {
     let kinds: &[NodeKind] = match cli.command.as_str() {
         "run" => &[NodeKind::Model],
         "test" => &[NodeKind::Test],
-        _ => &[NodeKind::Model, NodeKind::Test],
+        "snapshot" => &[NodeKind::Snapshot],
+        _ => &[NodeKind::Model, NodeKind::Snapshot, NodeKind::Test],
     };
     let order = exec::plan(&manifest, &cli.select, &cli.exclude, kinds)?;
     match cli.command.as_str() {
@@ -219,6 +240,11 @@ fn run(cli: &Cli) -> Result<(), String> {
                 which: which.to_string(),
                 full_refresh: cli.full_refresh,
                 no_publish: cli.no_publish,
+                recompile: cli.compile.then(|| {
+                    let root = root.clone();
+                    let args = cli.compiler_args.clone();
+                    Box::new(move || recompile(&root, &args)) as Box<dyn Fn() -> _>
+                }),
             },
         ),
     }

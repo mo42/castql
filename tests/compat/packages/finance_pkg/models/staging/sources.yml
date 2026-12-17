@@ -1,0 +1,7 @@
+version: 2
+sources:
+  - name: finance_raw
+    meta:
+      external_location: "{{ var('finance_data') }}/{name}.csv"
+    tables:
+      - name: payments

@@ -28,9 +28,9 @@ COMMANDS:
 OPTIONS:
     -p, --project <DIR>   Project root (default: current directory; also
                           --project-dir)
-    -t, --target <NAME>   The profile's target (dbt projects)
+    -t, --target <NAME>   The profile's target (projects with a project file)
         --profiles-dir <DIR>
-                          Where profiles.yml is (dbt projects)
+                          Where profiles.yml is (projects with a project file)
     -j, --jobs <N>        Parallel compile/run jobs (default: CPU count)
         --cxx <PATH>      C++ compiler (default: $CXX or c++)
         --portable        Do not optimize for the local CPU (-march=native)
@@ -207,7 +207,7 @@ fn run(cli: &Cli) -> Result<i32, String> {
                     start.elapsed().as_secs_f64()
                 );
             }
-            Ok(if failures.is_empty() {
+            Ok(if !failures.values().any(|f| f.is_error()) {
                 0
             } else {
                 EXIT_FAILURES
@@ -240,7 +240,7 @@ fn run(cli: &Cli) -> Result<i32, String> {
                 }
             }
             report_failures(&failures);
-            Ok(if failures.is_empty() {
+            Ok(if !failures.values().any(|f| f.is_error()) {
                 0
             } else {
                 EXIT_FAILURES
@@ -279,6 +279,13 @@ fn report_failures(failures: &driver::Failures) {
                 eprintln!("ERROR {name}: {}", e.trim().replace('\n', "\n      "))
             }
             driver::Failure::Skipped(d) => eprintln!("SKIP  {name} (upstream `{d}` failed)"),
+            driver::Failure::Deferred(why) => {
+                let why = driver::scrub_secrets(why);
+                eprintln!(
+                    "DEFER {name}: compiled when it runs ({})",
+                    why.trim().replace('\n', "\n      ")
+                )
+            }
         }
     }
 }

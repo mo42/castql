@@ -46,6 +46,9 @@ type ResultError = unsafe extern "C" fn(*mut DuckResult) -> *const c_char;
 type Count = unsafe extern "C" fn(*mut DuckResult) -> u64;
 type Value = unsafe extern "C" fn(*mut DuckResult, u64, u64) -> *mut c_char;
 type DestroyResult = unsafe extern "C" fn(*mut DuckResult);
+type ColumnName = unsafe extern "C" fn(*mut DuckResult, u64) -> *const c_char;
+type ColumnType = unsafe extern "C" fn(*mut DuckResult, u64) -> c_int;
+type IsNull = unsafe extern "C" fn(*mut DuckResult, u64, u64) -> bool;
 type FreeFn = unsafe extern "C" fn(*mut c_void);
 
 struct Duck {
@@ -59,6 +62,10 @@ struct Duck {
     free: FreeFn,
     disconnect: Destroy,
     close: Destroy,
+    column_count: Count,
+    column_name: ColumnName,
+    column_type: ColumnType,
+    is_null: IsNull,
 }
 
 /// The library: `CASTQL_LIBDUCKDB`, else libduckdb from the system.
@@ -86,6 +93,12 @@ fn library() -> Result<*mut c_void, String> {
 
 impl Duck {
     fn open(path: &Path) -> Result<Duck, String> {
+        Duck::open_with(Some(path))
+    }
+
+    /// A database file (read-only), or an in-memory database.
+    fn open_with(path: Option<&Path>) -> Result<Duck, String> {
+        let shown = path.map_or("DuckDB".to_string(), |p| p.display().to_string());
         let h = library()?;
         unsafe {
             let sym = |n: &CStr| {
@@ -107,11 +120,23 @@ impl Duck {
             if create_config(&mut cfg) != 0 {
                 return Err("DuckDB: out of memory".into());
             }
-            set_config(cfg, c"access_mode".as_ptr(), c"READ_ONLY".as_ptr());
-            let p = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| "invalid path")?;
+            if path.is_some() {
+                set_config(cfg, c"access_mode".as_ptr(), c"READ_ONLY".as_ptr());
+            }
+            let p = match path {
+                Some(path) => Some(
+                    CString::new(path.to_string_lossy().as_bytes()).map_err(|_| "invalid path")?,
+                ),
+                None => None,
+            };
             let mut db = std::ptr::null_mut();
             let mut err = std::ptr::null_mut();
-            let rc = open(p.as_ptr(), &mut db, cfg, &mut err);
+            let rc = open(
+                p.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
+                &mut db,
+                cfg,
+                &mut err,
+            );
             destroy_config(&mut cfg);
             if rc != 0 {
                 let m = if err.is_null() {
@@ -121,12 +146,12 @@ impl Duck {
                     free(err.cast());
                     m
                 };
-                return Err(format!("{}: {m}", path.display()));
+                return Err(format!("{shown}: {m}"));
             }
             let mut conn = std::ptr::null_mut();
             if connect(db, &mut conn) != 0 {
                 close(&mut db);
-                return Err(format!("{}: could not connect", path.display()));
+                return Err(format!("{shown}: could not connect"));
             }
             Ok(Duck {
                 db,
@@ -139,6 +164,10 @@ impl Duck {
                 free,
                 disconnect: std::mem::transmute(sym(c"duckdb_disconnect")?),
                 close,
+                column_count: std::mem::transmute(sym(c"duckdb_column_count")?),
+                column_name: std::mem::transmute(sym(c"duckdb_column_name")?),
+                column_type: std::mem::transmute(sym(c"duckdb_column_type")?),
+                is_null: std::mem::transmute(sym(c"duckdb_value_is_null")?),
             })
         }
     }
@@ -176,6 +205,84 @@ impl Duck {
             }
             (self.destroy_result)(&mut r);
             Ok(rows)
+        }
+    }
+}
+
+/// The result of a query run at compile time (`run_query` in templates):
+/// column names, DuckDB type ids (`duckdb_type`), and values as text.
+#[derive(Debug, Clone, Default)]
+pub struct QueryTable {
+    pub columns: Vec<String>,
+    pub types: Vec<i32>,
+    pub rows: Vec<Vec<Option<String>>>,
+}
+
+/// An in-memory DuckDB database, for the queries templates run when they
+/// are compiled.
+pub struct Session(Duck);
+
+// The library's handles are used from one thread at a time (a Mutex guards
+// the session).
+unsafe impl Send for Session {}
+
+impl Session {
+    pub fn memory() -> Result<Session, String> {
+        Duck::open_with(None).map(Session)
+    }
+
+    /// Runs statements, keeping no result.
+    pub fn execute(&self, sql: &str) -> Result<(), String> {
+        self.table(sql).map(|_| ())
+    }
+
+    /// Runs a query (the last statement's result is returned).
+    pub fn table(&self, sql: &str) -> Result<QueryTable, String> {
+        let d = &self.0;
+        let q = CString::new(sql).map_err(|_| "invalid query")?;
+        let mut r = DuckResult([0; 6]);
+        unsafe {
+            if (d.query)(d.conn, q.as_ptr(), &mut r) != 0 {
+                let e = (d.error)(&mut r);
+                let m = if e.is_null() {
+                    "unknown error".to_string()
+                } else {
+                    CStr::from_ptr(e).to_string_lossy().into_owned()
+                };
+                (d.destroy_result)(&mut r);
+                return Err(m);
+            }
+            let mut t = QueryTable::default();
+            let ncols = (d.column_count)(&mut r);
+            for j in 0..ncols {
+                let n = (d.column_name)(&mut r, j);
+                t.columns.push(if n.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr(n).to_string_lossy().into_owned()
+                });
+                t.types.push((d.column_type)(&mut r, j));
+            }
+            for i in 0..(d.rows)(&mut r) {
+                let mut row = vec![];
+                for j in 0..ncols {
+                    if (d.is_null)(&mut r, j, i) {
+                        row.push(None);
+                        continue;
+                    }
+                    let v = (d.value)(&mut r, j, i);
+                    row.push(if v.is_null() {
+                        None
+                    } else {
+                        let s = CStr::from_ptr(v).to_string_lossy().into_owned();
+                        (d.free)(v.cast());
+                        Some(s)
+                    });
+                }
+                t.rows.push(row);
+            }
+            (d.destroy_result)(&mut r);
+            Ok(t)
         }
     }
 }
