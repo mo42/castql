@@ -1,4 +1,4 @@
-//! The project file format: `dbt_project.yml`, `profiles.yml`, the YAML
+//! The project format: the project file, `profiles.yml`, the YAML
 //! property files next to the models (sources, model configs) and the
 //! config hierarchy.
 //!
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 pub const PROJECT_FILE: &str = "dbt_project.yml";
 
-/// `dbt_project.yml`.
+/// The project file.
 #[derive(Debug, Clone)]
 pub struct ProjectFile {
     pub name: String,
@@ -585,8 +585,8 @@ impl ProjectFile {
     }
 }
 
-/// Finds `profiles.yml`: `--profiles-dir`, `$DBT_PROFILES_DIR`, the project
-/// root, `~/.dbt`.
+/// Finds `profiles.yml`: `--profiles-dir`, the environment variable, the
+/// project root, the home directory.
 fn find_profiles(root: &Path, dir: Option<&Path>) -> Option<PathBuf> {
     let candidates = [
         dir.map(PathBuf::from),
@@ -935,7 +935,7 @@ fn level(tree: &Map<String, Json>) -> (Map<String, Json>, Map<String, Json>) {
     (config, children)
 }
 
-/// The config `dbt_project.yml` gives a node with this fqn (`[project,
+/// The config the project file gives a node with this fqn (`[project,
 /// folders…, name]`): deeper levels win.
 pub fn tree_config(tree: &Map<String, Json>, fqn: &[String]) -> Map<String, Json> {
     let mut out = Map::new();

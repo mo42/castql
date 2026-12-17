@@ -76,7 +76,7 @@ pub struct Project {
     /// The project's name (its project file's `name`, else the root
     /// folder's).
     pub name: String,
-    /// Whether it has a project file (dbt_project.yml).
+    /// Whether it has a project file.
     pub has_project_file: bool,
     pub models: BTreeMap<String, Model>,
     /// Seed name -> path relative to the project root.
@@ -497,7 +497,7 @@ impl Project {
         let root = root
             .canonicalize()
             .map_err(|e| format!("{}: {}", root.display(), e))?;
-        // A project with a project file (dbt_project.yml), else castql's
+        // A project with a project file, else castql's
         // own layout.
         let project_file = if root.join(crate::project_config::PROJECT_FILE).is_file() {
             Some(crate::project_config::ProjectFile::load(&root, &opts.vars)?)
@@ -656,7 +656,7 @@ impl Project {
                 sources: props.sources.clone(),
             },
         );
-        // Per query: its fqn and the configs from dbt_project.yml and the
+        // Per query: its fqn and the configs from the project file and the
         // property files.
         #[allow(clippy::type_complexity)]
         let mut fqns: BTreeMap<

@@ -108,12 +108,10 @@ WHERE day >= '{{ var("start", "2024-01-01") }}'
   and the Python string and dict methods.
 - `adapter.get_columns_in_relation(ref('x'))` returns the columns of
   query `x`, as `Column` objects (`is_string()`, `data_type`, …).
-- Portable SQL helpers are built in, in the `dbt` namespace that
-  templates call them by: `dbt.dateadd`, `dbt.datediff`,
-  `dbt.date_trunc`, `dbt.last_day`, `dbt.date_spine`, `dbt.concat`,
-  `dbt.hash`, `dbt.safe_cast`, `dbt.split_part`, `dbt.listagg`,
-  `dbt.type_string` (and the other `type_*`), `dbt.any_value`,
-  `dbt.bool_or`, the array helpers and more (`src/builtin_macros.rs`).
+- Portable SQL helpers are built in: `dateadd`, `datediff`, `date_trunc`,
+  `last_day`, `date_spine`, `concat`, `hash`, `safe_cast`, `split_part`,
+  `listagg`, `type_string` (and the other `type_*`), `any_value`,
+  `bool_or`, the array helpers and more (`src/builtin_macros.rs`).
   Each dispatches, so a project or package can replace it.
   `adapter.dispatch` finds `duckdb__`/`default__` implementations,
   following the project's `dispatch:` search order.
@@ -143,18 +141,18 @@ must also appear where parsing sees it, for example as
 `format('{{}}')`) goes in a `{% raw %}` block.
 
 ## Projects with a project file
-A folder with a `dbt_project.yml` is read in that project format, and
-castql's goal is that existing DuckDB projects in it run unchanged:
-- **`dbt_project.yml`**: castql reads `name`, `profile`, `model-paths`,
+A certain project structure also works: a folder with a project file,
+models in `models/` and connections in `profiles.yml`.
+- **Project file**: castql reads `name`, `profile`, `model-paths`,
   `seed-paths`, `macro-paths`, `test-paths`, `snapshot-paths`,
   `packages-install-path`, `dispatch` and `vars` (global and scoped to the
   project). It also reads the `models:`, `snapshots:` and `data_tests:`
   config trees: `+key` configs per folder and per model, where deeper
   levels win, `tags` add up and `meta` merges.
-- **Packages** are read from `dbt_packages/` (or
-  `packages-install-path`), where the usual package installer puts them;
-  castql does not download them. A `local:` package in `packages.yml` is
-  read from its folder when it is not installed.
+- **Packages** are read from the folder they are installed in
+  (`packages-install-path`); castql does not download them. A `local:`
+  package in `packages.yml` is read from its folder when it is not
+  installed.
   - Their macros and generic tests are available in their namespaces
     (`my_package.star(…)`), and dispatch follows the project's
     `dispatch:` config, so a project can override a package's
@@ -177,8 +175,7 @@ castql's goal is that existing DuckDB projects in it run unchanged:
     `read_csv(...)`. Any other source is a table in the target's DuckDB
     file, or in a database from its `attach:` list, read through libduckdb.
   - `models:` entries give `config` and `tags`.
-- **`profiles.yml`** (from `--profiles-dir`, `$DBT_PROFILES_DIR`, the
-  project or `~/.dbt`): the profile's target, or `--target`, gives
+- **`profiles.yml`** (from `--profiles-dir` or the project): the profile's target, or `--target`, gives
   `target` in templates and the databases of sources. Without a profile,
   the target is an in-memory DuckDB database named `dev`.
 - **Rendering**: all YAML files are rendered with `env_var()` and `var()`
@@ -245,14 +242,14 @@ dimensions):
 - **Configs**: `unique_key` (a column or a list), `strategy` `timestamp`
   (with `updated_at`) or `check` (with `check_cols`, `all` or a list),
   `hard_deletes` (`ignore`, `invalidate`, `new_record`; or the older
-  `invalidate_hard_deletes`), `dbt_valid_to_current` and
-  `snapshot_meta_column_names`.
-- **Columns**: the query's, then `dbt_scd_id`, `dbt_updated_at`,
-  `dbt_valid_from`, `dbt_valid_to` (and `dbt_is_deleted` with
-  `new_record`), with the values tools reading snapshots expect.
+  `invalidate_hard_deletes`) and `snapshot_meta_column_names`.
+- **Columns**: the query's, then the version's id, when the row was
+  updated, and from when to when the version was valid (and whether the
+  row was deleted, with `new_record`). `snapshot_meta_column_names`
+  renames them.
 - **Runs**: a snapshot is built like an incremental model, with two
   programs. The first run selects the current rows. Later runs close the
-  versions that changed or were deleted (`dbt_valid_to`) and add the new
+  versions that changed or were deleted and add the new
   ones. `--full-refresh` does not rebuild snapshots.
 - **Commands**: `castql snapshot` runs the snapshots, `castql build` runs
   them with the models, and `castql run` leaves them out.
@@ -276,7 +273,7 @@ is compiled into a program like a model.
   `test-paths`).
 - **Configs**: `severity`, `warn_if`, `error_if`, `where`, `limit`,
   `fail_calc`, `enabled` and `tags`, set on the test, in `config:`, or for
-  folders under `data_tests:` in `dbt_project.yml`.
+  folders under `data_tests:` in the project file.
 - **Failing rows** are written to `target/out/tests/<test>.csv`.
 
 ```sh
@@ -434,7 +431,7 @@ than the ones it was compiled with.
 - **Secrets stay out of `target/`.** The compiled SQL in
   `target/compiled/` and the errors castqlc prints show the values of
   secret variables as `${NAME}`. Secret variables are
-  `DBT_ENV_SECRET_…`, or names containing PASSWORD, SECRET, TOKEN,
+  those with names containing PASSWORD, SECRET, TOKEN,
   API_KEY, PRIVATE_KEY or PWD, or ending in `_PW` or `_PASS`. The plan in
   the generated C++ shows every `env_var()` value that way.
 - **Inputs are checked when a program opens them.** The types inferred
@@ -483,8 +480,8 @@ Compilation runs in stages, each in its own module:
    al., SIGMOD 2014, with a fixed split instead of morsels, to keep results
    deterministic).
 
-`src/project_config.rs` reads the project format (`dbt_project.yml`,
-profiles, YAML files, configs). `src/select.rs` implements the selection
+`src/project_config.rs` reads the project file,
+profiles, YAML files and configs. `src/select.rs` implements the selection
 syntax for the executor. `src/builtin_macros.rs` holds the builtin
 macros, `src/snapshot.rs` the snapshot SQL, and `src/artifacts.rs` writes
 `target/manifest.json`. `src/jinja.rs` renders templates (with
@@ -498,7 +495,7 @@ manifest and `src/graph.rs`.
 The runtime in `runtime/` is embedded in `castql`: a header with the templates
 and hot functions, and two `.cpp` files that are compiled once per compiler
 into `target/runtime/` and linked into every program. Compiling a query
-takes about 0.2–1 s.
+takes from under a second to a few seconds.
 
 ## Testing
 ```sh
@@ -516,7 +513,8 @@ castql, and compare every model's and snapshot's columns and rows, and
 the test results. Each tool runs twice, with the files of a project's
 `second_run/` in its `data/` before the second run. For a project with a
 `packages.yml`, the reference tool installs the packages (`deps`, which
-may need the network) and castql reads the same folder.
+may need the network) and castql reads the same folder. To check another
+project or package, put a project using it next to these.
 The conformance tests run the queries in `tests/duckdb/corpus/*.sql`
 through `castql` and through DuckDB and compare the results; 1096 of 1097
 agree. `CASTQL_THREADS=4 CASTQL_MIN_PART_BYTES=1` splits even tiny files across
