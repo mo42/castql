@@ -1,7 +1,3 @@
 {% macro default__safe_add(field_list) -%}
-    {%- set fields = [] -%}
-    {%- for field in field_list -%}
-        {%- do fields.append("coalesce(" ~ field ~ ", 0)") -%}
-    {%- endfor -%}
-    ({{ fields | join(' + ') }})
+(0 {%- for f in field_list %} + coalesce({{ f }}, 0) {%- endfor %})
 {%- endmacro %}

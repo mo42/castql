@@ -129,11 +129,13 @@ select {{ column_name }} from {{ model }} where {{ column_name }} is null
 
 {# One row per value found more than once. #}
 {% test unique(model, column_name) %}
-select {{ column_name }} as unique_field, count(*) as n_records
-from {{ model }}
-where {{ column_name }} is not null
-group by {{ column_name }}
-having count(*) > 1
+select unique_field, n_records
+from (
+    select {{ column_name }} as unique_field, count(*) as n_records
+    from {{ model }}
+    group by {{ column_name }}
+) as per_value
+where n_records > 1 and unique_field is not null
 {% endtest %}
 
 {# One row per value outside the list (nulls pass). #}

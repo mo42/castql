@@ -448,6 +448,20 @@ than the ones it was compiled with.
     misread value.
   - The error says to compile again.
 
+## Licenses
+castql is under the [MIT license](../LICENSE). This matters when you pass
+compiled programs on to others, not when you run them yourself:
+- A program contains castql's runtime, so include castql's license with it.
+- A statically linked program also contains the C library. With glibc, that
+  brings the conditions of the LGPL. `--dynamic` leaves the C and C++
+  libraries out of the program.
+- Libraries loaded when a program runs (libpq, libduckdb, libzstd, …) are
+  not part of it.
+
+The runtime's tables of letter cases and accents follow the
+[Unicode Character Database](https://www.unicode.org/license.txt)
+(© Unicode, Inc.).
+
 ## Architecture
 Compilation runs in stages, each in its own module:
 

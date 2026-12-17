@@ -3,6 +3,9 @@ name = "castql"
 version = "0.1.0"
 edition = "2021"
 description = "Compile SQL queries into native programs and run them as a pipeline"
+license = "MIT"
+repository = "https://github.com/mo42/castql"
+readme = "README.md"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
