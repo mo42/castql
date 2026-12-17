@@ -182,6 +182,31 @@ static size_t env_size(const char* name, size_t dflt) {
   return *end ? dflt : size_t(n);
 }
 
+void parallel_run(size_t n, void (*f)(void* ctx, size_t t), void* ctx) {
+  if (n <= 1) {
+    f(ctx, 0);
+    return;
+  }
+  std::vector<std::thread> ts;
+  ts.reserve(n - 1);
+  for (size_t t = 1; t < n; ++t)
+    ts.emplace_back(f, ctx, t);
+  f(ctx, 0);
+  for (auto& t : ts)
+    t.join();
+}
+
+CASTQL_RADIX_SORT_KEYS(1)
+CASTQL_RADIX_SORT_KEYS(2)
+CASTQL_RADIX_SORT_KEYS(3)
+CASTQL_RADIX_SORT_KEYS(4)
+
+void sort_by_seq(std::pair<uint64_t, void*>* p, size_t n) {
+  key_sort<1, true>(
+      p, n, [](const auto& r, uint64_t* o) { *o = r.first; },
+      [](const auto& a, const auto& b) { return a.first < b.first; }, threads());
+}
+
 size_t threads() {
   static const size_t n = [] {
     size_t hw = std::thread::hardware_concurrency();

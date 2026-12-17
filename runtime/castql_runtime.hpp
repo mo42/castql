@@ -221,19 +221,16 @@ template <class T> void concat_parts(std::vector<Local<T>>& parts) {
     std::vector<T>().swap(parts[t]);
   }
 }
-// Runs f(0) ... f(n - 1) in parallel (f(0) on the calling thread).
+// Runs f(ctx, 0) ... f(ctx, n - 1) in parallel (f(ctx, 0) on the calling
+// thread).
+void parallel_run(size_t n, void (*f)(void* ctx, size_t t), void* ctx);
+// Runs f(0) ... f(n - 1) in parallel (f(0) on the calling thread). f is
+// called through a pointer, once per thread, so that the code starting
+// threads is compiled once, in the runtime, and not for every f.
 template <class F> void parallel(size_t n, F&& f) {
-  if (n <= 1) {
-    f(size_t(0));
-    return;
-  }
-  std::vector<std::thread> ts;
-  ts.reserve(n - 1);
-  for (size_t t = 1; t < n; ++t)
-    ts.emplace_back([&f, t] { f(t); });
-  f(size_t(0));
-  for (auto& t : ts)
-    t.join();
+  parallel_run(
+      n, [](void* ctx, size_t t) { (*static_cast<std::remove_reference_t<F>*>(ctx))(t); },
+      const_cast<void*>(static_cast<const void*>(std::addressof(f))));
 }
 
 // ---------------------------------------------------------------- nullability
@@ -2791,6 +2788,9 @@ template <size_t W, bool Exact, class T, class KeyF, class Less>
 void key_sort(T* rows, size_t n, KeyF key, Less tie, size_t t);
 template <class F> void parallel_ranges(size_t n, size_t t, F&& f);
 size_t agg_local_max();
+// Sorts pairs by their first member, stably, on all threads (in the runtime,
+// compiled once: merge_spilled puts any kind of groups in order with it).
+void sort_by_seq(std::pair<uint64_t, void*>* p, size_t n);
 constexpr int AGG_LP = 8;
 constexpr size_t AGG_PARTS = size_t(1) << AGG_LP;
 inline size_t agg_part(uint64_t h) { return size_t(h >> (64 - AGG_LP)); }
@@ -2831,19 +2831,17 @@ std::vector<typename Table::value_type*> merge_spilled(const std::vector<Table*>
   std::vector<size_t> off(P + 1, 0);
   for (size_t p = 0; p < P; ++p)
     off[p + 1] = off[p] + store[p].size();
-  std::vector<std::pair<uint64_t, Item*>> keyed(off[P]);
+  std::vector<std::pair<uint64_t, void*>> keyed(off[P]);
   parallel_for(P, threads(), [&](size_t p) {
     size_t pos = off[p];
     for (Item& it : store[p])
       keyed[pos++] = {uint64_t(seq(it)), &it};
   });
-  key_sort<1, true>(
-      keyed.data(), keyed.size(), [](const auto& r, uint64_t* o) { *o = r.first; },
-      [](const auto& a, const auto& b) { return a.first < b.first; }, threads());
+  sort_by_seq(keyed.data(), keyed.size());
   std::vector<Item*> order(keyed.size());
   parallel_ranges(keyed.size(), threads(), [&](size_t a, size_t e) {
     for (size_t i = a; i < e; ++i)
-      order[i] = keyed[i].second;
+      order[i] = static_cast<Item*>(keyed[i].second);
   });
   return order;
 }
@@ -3308,6 +3306,25 @@ void row_radix_sort(T* src, T* dst, size_t n, const KeyBits<W>& bits, bool to_ds
   });
 }
 
+// The order of exact keys: the words, then the index. It depends on nothing
+// but W, so the radix sorts of the usual widths are compiled once, in the
+// runtime.
+template <size_t W> struct KeyLess {
+  bool operator()(const NKey<W>& a, const NKey<W>& b) const {
+    for (size_t i = 0; i < W; ++i)
+      if (a.k[i] != b.k[i])
+        return a.k[i] < b.k[i];
+    return a.idx < b.idx;
+  }
+};
+#define CASTQL_RADIX_SORT_KEYS(W)                                                                  \
+  template void radix_sort_keys<W, KeyLess<W>>(NKey<W>*, NKey<W>*, size_t, const KeyBits<W>&, bool, \
+                                               KeyLess<W>&, size_t);
+extern CASTQL_RADIX_SORT_KEYS(1)
+extern CASTQL_RADIX_SORT_KEYS(2)
+extern CASTQL_RADIX_SORT_KEYS(3)
+extern CASTQL_RADIX_SORT_KEYS(4)
+
 // Stable sort of [rows, rows + n) by normalized keys: key(row, out) writes W
 // words. Exact: the words decide; otherwise words that tie are decided by
 // tie (the full comparison). Equal rows keep their order (the index breaks
@@ -3339,18 +3356,6 @@ void key_sort(T* rows, size_t n, KeyF key, Less tie, size_t t) {
     return;
   }
   using K = NKey<W>;
-  auto less = [&](const K& a, const K& b) {
-    for (size_t i = 0; i < W; ++i)
-      if (a.k[i] != b.k[i])
-        return a.k[i] < b.k[i];
-    if constexpr (!Exact) {
-      if (tie(rows[a.idx], rows[b.idx]))
-        return true;
-      if (tie(rows[b.idx], rows[a.idx]))
-        return false;
-    }
-    return a.idx < b.idx;
-  };
   RawBuf<K> ks(n), scratch(n);
   const size_t kt = std::max<size_t>(1, std::min(t, n / 4096));
   std::vector<KeyBits<W>> kb(kt);
@@ -3364,7 +3369,22 @@ void key_sort(T* rows, size_t n, KeyF key, Less tie, size_t t) {
   });
   for (size_t i = 1; i < kt; ++i)
     kb[0].add(kb[i]);
-  radix_sort_keys(ks.p, scratch.p, n, kb[0], false, less, t);
+  if constexpr (Exact) {
+    KeyLess<W> less;
+    radix_sort_keys(ks.p, scratch.p, n, kb[0], false, less, t);
+  } else {
+    auto less = [&](const K& a, const K& b) {
+      for (size_t i = 0; i < W; ++i)
+        if (a.k[i] != b.k[i])
+          return a.k[i] < b.k[i];
+      if (tie(rows[a.idx], rows[b.idx]))
+        return true;
+      if (tie(rows[b.idx], rows[a.idx]))
+        return false;
+      return a.idx < b.idx;
+    };
+    radix_sort_keys(ks.p, scratch.p, n, kb[0], false, less, t);
+  }
   // Rows in key order.
   RawBuf<T> tmp(n);
   parallel_ranges(n, t, [&](size_t a, size_t e) {
