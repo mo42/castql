@@ -76,8 +76,7 @@ table names (`FROM orders`) keep working next to `ref()`.
 - Connection strings are resolved from the environment at run time and are
   never compiled into a binary.
 - Binaries check the schemas of their input files when they open them.
-- The manifest records fingerprints of the input files, so the executor can
-  warn when they changed.
+- (Dropped: fingerprints of the input files in the manifest; see phase 6.)
 
 ## Phases
 1. Done: split into `castqlc` and `castql`, add the manifest, and switch
@@ -108,6 +107,12 @@ table names (`FROM orders`) keep working next to `ref()`.
    with new data before the second run. Still open: `on_schema_change`
    other than `ignore`, `microbatch`, `merge` with update-column lists,
    publishing inlined views as DuckDB views, external `partition_by`.
-6. Runtime parameters: secrets from the environment, schema checks.
+6. Done: connection strings resolve what `env_var()` gave from the
+   environment at run time (`${NAME}` in the program); secret values are
+   hidden in `target/compiled/` and messages; Parquet and DuckDB inputs
+   are type-checked when opened (CSV already was). Decided against: file
+   fingerprints in the manifest. Data files change between runs by
+   design, so a warning would fire on every run, and the checks at open
+   catch the changes that matter (columns and types).
 7. Later: packages (`dbt_utils`, `adapter.dispatch`), snapshots, a
    dbt-compatible `manifest.json`, `run_query` at compile time.

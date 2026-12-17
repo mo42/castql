@@ -3913,6 +3913,9 @@ const std::string& local_file(const std::string& f, const char* compression = "a
 // as a temporary Parquet file (removed when the program ends); DuckDB's
 // library is loaded when needed (CASTQL_LIBDUCKDB names it).
 const std::string& duckdb_export(const char* db, const char* sql);
+// A connection string with `${NAME}` replaced by environment variable NAME
+// (which must be set) and `$$` by `$`: what castqlc read with env_var().
+const std::string& env_text(const char* tmpl);
 // Runs SQL statements on the DuckDB database file `db` (opened for writing;
 // created if missing), with DuckDB's library, in one transaction, after
 // dropping the tables or views `drops` (schema, name) if they exist.
@@ -5117,6 +5120,43 @@ public:
         unexpected_null(col);
       return value<T>(c, row_, col);
     }
+  }
+
+  // Checks, once when the file is opened, that column i can be read as T:
+  // the file may have changed since the program was compiled.
+  template <class T> void check(size_t i, const char* col) const {
+    using U = unopt_t<T>;
+    const pq::Column& c = cols_[i];
+    if (c.nest >= 0 || is_nested_v<U>)
+      return; // get() checks nested columns
+    const bool bytes = c.phys == pq::BYTE_ARRAY || c.phys == pq::FIXED;
+    const bool integer = c.phys == pq::INT32 || c.phys == pq::INT64;
+    const bool plain_int = integer && (c.kind == pq::Kind::Plain || c.kind == pq::Kind::Unsigned);
+    bool ok = true;
+    if constexpr (std::is_same_v<U, std::string>)
+      ok = bytes && c.kind != pq::Kind::Decimal && c.kind != pq::Kind::Interval;
+    else if constexpr (std::is_same_v<U, bool>)
+      ok = c.phys == pq::BOOLEAN;
+    else if constexpr (std::is_same_v<U, double>)
+      ok = c.phys == pq::FLOAT || c.phys == pq::DOUBLE || plain_int;
+    else if constexpr (is_int_v<U>)
+      ok = (plain_int && (sizeof(U) >= 8 || c.phys == pq::INT32)) || c.phys == pq::BOOLEAN ||
+           (c.kind == pq::Kind::Decimal && c.scale == 0 && (integer || bytes) && sizeof(U) >= 8);
+    else if constexpr (is_dec_v<U>)
+      ok = (c.kind == pq::Kind::Decimal && (integer || bytes)) || plain_int;
+    else if constexpr (std::is_same_v<U, Date>)
+      ok = c.kind == pq::Kind::Date;
+    else if constexpr (std::is_same_v<U, Timestamp> || std::is_same_v<U, TimestampTz>)
+      ok = c.kind == pq::Kind::Timestamp || c.phys == pq::INT96 ||
+           (std::is_same_v<U, Timestamp> && c.kind == pq::Kind::Date);
+    else if constexpr (std::is_same_v<U, Time> || std::is_same_v<U, TimeTz>)
+      ok = c.kind == pq::Kind::Time;
+    else if constexpr (std::is_same_v<U, Interval>)
+      ok = c.kind == pq::Kind::Interval || c.phys == pq::BYTE_ARRAY ||
+           (c.phys == pq::FIXED && (c.type_len == 12 || c.type_len == 16));
+    if (!ok)
+      fail(path_ + ": column '" + col + "' is no longer " + type_name<U>() +
+           " (the file changed since the program was compiled: compile it again)");
   }
 
 private:

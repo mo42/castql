@@ -275,6 +275,7 @@ fn report_failures(failures: &driver::Failures) {
     for (name, f) in failures {
         match f {
             driver::Failure::Error(e) => {
+                let e = driver::scrub_secrets(e);
                 eprintln!("ERROR {name}: {}", e.trim().replace('\n', "\n      "))
             }
             driver::Failure::Skipped(d) => eprintln!("SKIP  {name} (upstream `{d}` failed)"),

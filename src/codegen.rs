@@ -26,7 +26,7 @@ pub fn generate(model: &str, p: &Program) -> R<String> {
     s += "#include \"castql_runtime.hpp\"\n";
     s += &format!("// Output schema: {}\n", comment(&p.schema().describe()));
     s += "/* Logical plan:\n";
-    s += &p.explain().replace("*/", "* /");
+    s += &crate::jinja::scrub_plan(&p.explain()).replace("*/", "* /");
     s += "*/\n";
     s += "\n// ------------------------------------------------------------ structs\n";
     s += &decls;
@@ -81,7 +81,7 @@ pub fn generate_script(
                     "\n// ------------------------------------------------------------ statement {}\n/* {}\n\n{}*/\nnamespace s{i} {{\n{decls}{run}}}\n",
                     i + 1,
                     sql.replace("*/", "* /"),
-                    program.explain().replace("*/", "* /")
+                    crate::jinja::scrub_plan(&program.explain()).replace("*/", "* /")
                 );
                 let call =
                     format!("s{i}::run(sc_.stage({slot}, {i}), affected_);\nsc_.staged({slot});\n");
@@ -114,7 +114,7 @@ pub fn generate_script(
         s += &format!(
             "\n// ------------------------------------------------------------ result\n// Output schema: {}\n/* {}*/\nnamespace q {{\n{decls}{run}}}\n",
             comment(&p.schema().describe()),
-            p.explain().replace("*/", "* /")
+            crate::jinja::scrub_plan(&p.explain()).replace("*/", "* /")
         );
     }
     s += "\nint main(int argc, char** argv) {\ncastql::set_args(argc, argv);\n";
@@ -1135,7 +1135,12 @@ const auto st = castql::val(a2);
             src.format,
             crate::source::Format::Postgres | crate::source::Format::Mysql
         ) {
-            cpp_str(&src.files[0])
+            // What env_var() gave is read from the environment when the
+            // program runs, not compiled in (passwords, hosts).
+            match crate::jinja::env_template(&src.files[0]) {
+                Some(t) => format!("castql::env_text({}).c_str()", cpp_str(&t)),
+                None => cpp_str(&src.files[0]),
+            }
         } else if src.format == crate::source::Format::DuckDb {
             // DuckDB copies the columns used to a Parquet file.
             let l = src
@@ -1173,7 +1178,8 @@ const auto st = castql::val(a2);
         } else {
             cpp_str(&src.files[0])
         };
-        let mut s = format!("{{ // scan {}\n", comment(&src.path()));
+        let shown = crate::jinja::env_template(&src.path()).unwrap_or_else(|| src.path());
+        let mut s = format!("{{ // scan {}\n", comment(&shown));
         if multi {
             let pats: Vec<String> = src.files.iter().map(|f| cpp_str(f)).collect();
             s += &format!(
@@ -1326,6 +1332,22 @@ const auto st = castql::val(a2);
                 }
                 ColLookup::FileName | ColLookup::Hive(_) => String::new(),
             };
+            // Parquet files carry types: check them once (see check<T>).
+            if matches!(
+                src.format,
+                crate::source::Format::Parquet | crate::source::Format::DuckDb
+            ) && matches!(src.lookup[*ci], ColLookup::Name(_))
+            {
+                let t = src.schema.cols[*ci].ty.cpp();
+                s += &if src.union_by_name {
+                    format!(
+                        "if (i{k}_{ci} != SIZE_MAX) {base}.check<{t}>(i{k}_{ci}, {});\n",
+                        cpp_str(name)
+                    )
+                } else {
+                    format!("{base}.check<{t}>(i{k}_{ci}, {});\n", cpp_str(name))
+                };
+            }
         }
         if let Some(bind) = &par {
             s += &format!(

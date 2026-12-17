@@ -616,3 +616,35 @@ fn duck_rows(dir: &std::path::Path, parquet: &str) -> Vec<String> {
     let text = std::fs::read_to_string(q.join("target/out/peek.csv")).unwrap();
     text.lines().skip(1).map(String::from).collect()
 }
+
+#[test]
+fn changed_parquet_types_are_caught() {
+    // A program compiled against a Parquet file whose column type changed
+    // since refuses it rather than misreading the values.
+    let dir = std::env::temp_dir().join(format!("castql-pqcheck-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("queries")).unwrap();
+    std::fs::write(dir.join("queries/a.sql"), "select 1 as id, 'x' as name").unwrap();
+    std::fs::write(dir.join("queries/b.sql"), "select id + 1 as n from a").unwrap();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_castql"))
+            .args(["run", "--portable", "-p"])
+            .arg(&dir)
+            .output()
+            .unwrap()
+    };
+    assert!(run().status.success());
+    let old_b = dir.join("old_b");
+    std::fs::copy(dir.join("target/bin/b"), &old_b).unwrap();
+    // `a` now writes id as text; b's old program reads the new file.
+    std::fs::write(dir.join("queries/a.sql"), "select 'one' as id, 'x' as name").unwrap();
+    let _ = run();
+    let out = Command::new(&old_b).current_dir(&dir).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(!out.status.success());
+    assert!(
+        err.contains("target/out/a.parquet: column 'id' is no longer"),
+        "{err}"
+    );
+}

@@ -331,6 +331,11 @@ int main(int argc, char** argv) {\n\
   return 0;\n\
 }\n";
 
+/// A message with the values of secret environment variables hidden.
+pub fn scrub_secrets(text: &str) -> String {
+    crate::jinja::scrub_secrets(text)
+}
+
 /// The name an incremental model's second program is built under.
 pub fn incremental_bin(name: &str) -> String {
     format!("{name}.incremental")
@@ -963,7 +968,7 @@ pub fn compile_project(
             let written = path
                 .parent()
                 .map_or(Ok(()), std::fs::create_dir_all)
-                .and_then(|_| std::fs::write(&path, sql));
+                .and_then(|_| std::fs::write(&path, crate::jinja::scrub_secrets(sql)));
             written.map_err(|e| format!("{}: {e}", path.display()))?;
         }
         let columns = info
@@ -979,7 +984,7 @@ pub fn compile_project(
             })
             .unwrap_or_default();
         let (error, skipped) = match failures.get(name) {
-            Some(Failure::Error(e)) => (Some(e.clone()), None),
+            Some(Failure::Error(e)) => (Some(crate::jinja::scrub_secrets(e)), None),
             Some(Failure::Skipped(d)) => (None, Some(d.clone())),
             None => (None, None),
         };

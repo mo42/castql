@@ -3180,6 +3180,35 @@ const std::string& duckdb_export(const char* path, const char* sql) {
   return duck_files.back();
 }
 
+const std::string& env_text(const char* tmpl) {
+  static std::mutex mu;
+  static std::deque<std::string> texts; // references stay valid
+  std::string out;
+  for (const char* p = tmpl; *p; ++p) {
+    if (p[0] == '$' && p[1] == '$') {
+      out += '$';
+      ++p;
+    } else if (p[0] == '$' && p[1] == '{') {
+      const char* end = std::strchr(p + 2, '}');
+      if (!end)
+        fail(std::string("internal: bad connection template ") + tmpl);
+      std::string name(p + 2, end);
+      const char* v = std::getenv(name.c_str());
+      if (!v)
+        fail("environment variable " + name +
+             " is not set (a connection string reads it, as env_var() did when the program was "
+             "compiled)");
+      out += v;
+      p = end;
+    } else {
+      out += *p;
+    }
+  }
+  std::lock_guard lock(mu);
+  texts.push_back(std::move(out));
+  return texts.back();
+}
+
 void duckdb_execute(const char* path, const std::vector<std::pair<std::string, std::string>>& drops,
                     const std::string& sql) {
   const DuckApi& d = libduckdb();
@@ -3314,8 +3343,15 @@ MyReader::MyReader(const char* conninfo, const char* sql, std::initializer_list<
   if (!m.connect(conn_, has_host ? host.c_str() : nullptr, has_user ? user.c_str() : nullptr,
                  has_pw ? pw.c_str() : nullptr, has_db ? db.c_str() : nullptr, port,
                  has_sock ? sock.c_str() : nullptr, 0))
-    fail(std::string("IO Error: Failed to connect to MySQL database with parameters \"") + conninfo +
-         "\": " + m.error(conn_));
+  {
+    // As DuckDB words it, but without the password.
+    std::string shown = conninfo;
+    if (has_pw && !pw.empty())
+      for (size_t at; (at = shown.find(pw)) != std::string::npos;)
+        shown.replace(at, pw.size(), "***");
+    fail("IO Error: Failed to connect to MySQL database with parameters \"" + shown + "\": " +
+         m.error(conn_));
+  }
   auto run = [&](std::string_view q) {
     if (m.query(conn_, q.data(), (unsigned long)q.size()) != 0)
       fail(std::string("MySQL: ") + m.error(conn_));

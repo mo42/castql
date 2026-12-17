@@ -985,15 +985,7 @@ impl Renderer {
             eprintln!("{msg}");
             String::new()
         });
-        env.add_function(
-            "env_var",
-            |name: String, default: Option<String>| match std::env::var(&name) {
-                Ok(v) => Ok(v),
-                Err(_) => default.ok_or_else(|| {
-                    op_error(format!("Env var required but not provided: '{name}'"))
-                }),
-            },
-        );
+        env.add_function("env_var", env_var);
         env.add_function("is_incremental", || false);
         env.add_global(
             "exceptions",
@@ -1163,6 +1155,92 @@ impl Renderer {
     }
 }
 
+/// The environment variables `env_var()` read (that were set), with their
+/// values: what is resolved again when a program runs (see `env_template`).
+static ENV_USED: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+/// dbt's `env_var(name, default)`.
+fn env_var(name: String, default: Option<String>) -> Result<String, Error> {
+    match std::env::var(&name) {
+        Ok(v) => {
+            ENV_USED.lock().unwrap().insert(name, v.clone());
+            Ok(v)
+        }
+        Err(_) => {
+            default.ok_or_else(|| op_error(format!("Env var required but not provided: '{name}'")))
+        }
+    }
+}
+
+/// A connection string as the program resolves it when it runs: the
+/// values `env_var()` gave become `${NAME}`, and `$` becomes `$$`. None if
+/// no such value occurs in it.
+pub fn env_template(s: &str) -> Option<String> {
+    let used = ENV_USED.lock().unwrap();
+    // The longest values first, so that one containing another wins.
+    let mut vars: Vec<(&String, &String)> = used.iter().filter(|(_, v)| v.len() >= 3).collect();
+    vars.sort_by_key(|(n, v)| (std::cmp::Reverse(v.len()), (*n).clone()));
+    let mut out = String::new();
+    let mut found = false;
+    let mut i = 0;
+    'outer: while i < s.len() {
+        for (name, value) in &vars {
+            if s[i..].starts_with(value.as_str()) {
+                out += &format!("${{{name}}}");
+                i += value.len();
+                found = true;
+                continue 'outer;
+            }
+        }
+        let c = s[i..].chars().next().unwrap();
+        if c == '$' {
+            out.push('$');
+        }
+        out.push(c);
+        i += c.len_utf8();
+    }
+    found.then_some(out)
+}
+
+/// A plan as shown in generated code: env_var() values as `${NAME}`.
+pub fn scrub_plan(plan: &str) -> String {
+    env_template(plan).unwrap_or_else(|| plan.to_string())
+}
+
+/// Text written to target/ (compiled SQL, messages), with the values of
+/// secret environment variables (dbt's `DBT_ENV_SECRET_` prefix, or a name
+/// with PASSWORD, SECRET, TOKEN, …) shown as `${NAME}`.
+pub fn scrub_secrets(text: &str) -> String {
+    let used = ENV_USED.lock().unwrap();
+    let mut out = text.to_string();
+    let mut secrets: Vec<(&String, &String)> = used
+        .iter()
+        .filter(|(n, v)| {
+            let n = n.to_ascii_uppercase();
+            !v.is_empty()
+                && (n.starts_with("DBT_ENV_SECRET")
+                    || [
+                        "PASSWORD",
+                        "PASSWD",
+                        "PWD",
+                        "SECRET",
+                        "TOKEN",
+                        "API_KEY",
+                        "PRIVATE_KEY",
+                    ]
+                    .iter()
+                    .any(|k| n.contains(k))
+                    || n.ends_with("_PW")
+                    || n.ends_with("_PASS"))
+        })
+        .collect();
+    secrets.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+    for (name, value) in secrets {
+        out = out.replace(value.as_str(), &format!("${{{name}}}"));
+    }
+    out
+}
+
 /// Renders a YAML file of the project (`dbt_project.yml`, `profiles.yml`,
 /// property files) with what dbt offers there: `env_var()`, `var()`,
 /// `target` (for property files) and `doc()` (descriptions are ignored).
@@ -1181,11 +1259,7 @@ pub fn render_config(
             .build()
             .expect("default syntax"),
     );
-    env.add_function("env_var", |name: String, default: Option<String>| {
-        std::env::var(&name).or_else(|_| {
-            default.ok_or_else(|| op_error(format!("Env var required but not provided: '{name}'")))
-        })
-    });
+    env.add_function("env_var", env_var);
     let vars = vars.clone();
     env.add_function(
         "var",
@@ -1235,6 +1309,20 @@ mod tests {
             BTreeMap::new(),
             &Map::new(),
         )
+    }
+
+    #[test]
+    fn env_templates() {
+        std::env::set_var("CASTQL_TEST_PW", "s3cr$t");
+        std::env::set_var("CASTQL_TEST_HOST", "db.example");
+        env_var("CASTQL_TEST_PW".into(), None).unwrap();
+        env_var("CASTQL_TEST_HOST".into(), None).unwrap();
+        assert_eq!(
+            env_template("host=db.example password=s3cr$t app=$x").unwrap(),
+            "host=${CASTQL_TEST_HOST} password=${CASTQL_TEST_PW} app=$$x"
+        );
+        assert_eq!(env_template("host=other"), None);
+        assert!(env_var("CASTQL_TEST_UNSET_X".into(), Some("d".into())).unwrap() == "d");
     }
 
     #[test]

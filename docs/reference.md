@@ -346,6 +346,37 @@ threads.
   shows `sort skipped`); the program still checks the order and fails if
   the input file was changed.
 
+## Deploying compiled programs
+A compiled `target/` folder runs where no compiler is installed (`castql
+run --no-compile`), and it may run against other data and other databases
+than the ones it was compiled with.
+- **Secrets stay out of programs.** Any part of a PostgreSQL or MySQL
+  connection string that came from `env_var()` (in a query or in
+  `profiles.yml`) is read from the environment when the program runs:
+  - The program gets `${NAME}`, not the value, so the same program
+    connects to whichever database the environment names.
+  - If the variable is not set, the program fails with an error that
+    names it.
+  - S3 credentials (`AWS_ACCESS_KEY_ID`, …) are read at run time anyway.
+  - A password written literally into the SQL is compiled in: use
+    `env_var()` for it.
+- **Secrets stay out of `target/`.** The compiled SQL in
+  `target/compiled/` and the errors castqlc prints show the values of
+  secret variables as `${NAME}`. Secret variables are dbt's
+  `DBT_ENV_SECRET_…`, or names containing PASSWORD, SECRET, TOKEN,
+  API_KEY, PRIVATE_KEY or PWD, or ending in `_PW` or `_PASS`. The plan in
+  the generated C++ shows every `env_var()` value that way.
+- **Inputs are checked when a program opens them.** The types inferred
+  when compiling are compiled in, so a program checks that its inputs
+  still match:
+  - CSV columns are found by name, and a value that does not parse as
+    the column's type is an error.
+  - Parquet columns (including DuckDB tables, which are read as Parquet)
+    must still have a compatible type. For example, a column that became
+    text, or a 32-bit integer that became 64-bit, is an error, not a
+    misread value.
+  - The error says to compile again.
+
 ## Architecture
 Compilation runs in stages, each in its own module:
 
